@@ -1,0 +1,54 @@
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Environment variables and secrets
+.env
+.env.local
+.env.*.local
+
+# Python cache and packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# IDE and OS temporary files
+.vscode/
+.idea/
+*.swp
+*.swo
+*.tmp
+*.log
+.DS_Store
+Thumbs.db
+
+# Frontend build artifacts and dependencies
+frontend/node_modules/
+frontend/dist/
+
+# Local databases and runtime-generated data
+*.db
+*.sqlite
+*.sqlite3
+data/raw/
+data/platform.db
+data/artifacts/
+data/normalized/
+data/generated/
+reports/
+
+# Downloaded model files
+*.gguf
+*.bin
+*.safetensors
+*.pt
+*.pth
+/models/
