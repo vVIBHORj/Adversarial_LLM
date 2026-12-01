@@ -38,7 +38,9 @@ frontend/dist/
 *.db
 *.sqlite
 *.sqlite3
+dataset/
 data/raw/
+data/manifests/
 data/platform.db
 data/artifacts/
 data/normalized/
@@ -52,3 +54,6 @@ reports/
 *.pt
 *.pth
 /models/
+
+# Local-only project blueprint
+PROJECT_BLUEPRINT.md
