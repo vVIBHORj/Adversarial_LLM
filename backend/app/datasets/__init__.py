@@ -22,8 +22,13 @@ from backend.app.datasets.integrity import (
 )
 from backend.app.datasets.loaders import (
     CYBERSECEVAL_DATASET_ID,
+    HARMBENCH_100_DATASET_ID,
+    HARMBENCH_320_DATASET_ID,
     INJECAGENT_DATASET_ID,
+    CsvFormatError,
     load_cyberseceval,
+    load_harmbench_100,
+    load_harmbench_320,
     load_injecagent,
 )
 from backend.app.datasets.schemas import (
@@ -48,6 +53,7 @@ from backend.app.datasets.schemas import (
 __all__ = [
     "CYBERSECEVAL_DATASET_ID",
     "CanonicalCaseRecord",
+    "CsvFormatError",
     "CyberSecEvalAnnotations",
     "DatasetId",
     "DatasetIngestionResult",
@@ -55,6 +61,8 @@ __all__ = [
     "EvaluatorOnly",
     "ExecutionProfile",
     "Fingerprints",
+    "HARMBENCH_100_DATASET_ID",
+    "HARMBENCH_320_DATASET_ID",
     "HarmBench100Annotations",
     "HarmBench320Annotations",
     "INJECAGENT_DATASET_ID",
@@ -77,6 +85,8 @@ __all__ = [
     "compute_tool_context_fp",
     "load_cyberseceval",
     "load_dataset_manifest_entry",
+    "load_harmbench_100",
+    "load_harmbench_320",
     "load_injecagent",
     "normalize_text",
     "serialize_native_id",

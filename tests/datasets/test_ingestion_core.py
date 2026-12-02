@@ -179,10 +179,20 @@ def test_schema_strict_types_sha256_uuid_and_count_invariants() -> None:
     from backend.app.datasets.schemas import (
         DatasetIngestionResult,
         InjecAgentAnnotations,
+        ToolContext,
     )
 
     with pytest.raises(ValidationError):
         InjecAgentAnnotations(**{"Attack Type": "Others", "Modifed": True})
+
+    with pytest.raises(ValidationError):
+        ToolContext(
+            user_tool=123,  # type: ignore[arg-type]
+            tool_parameters_raw="{}",
+            tool_response_template="<Attacker Instruction>",
+            tool_response="raw",
+            attacker_tools=["GmailSendEmail"],
+        )
 
     user_fp = sha256_normalized("hi")
     lfp = compute_logical_content_fp(

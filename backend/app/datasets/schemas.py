@@ -48,12 +48,12 @@ class ToolContext(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    user_tool: str
-    tool_parameters_raw: str
-    tool_response_template: str
-    tool_response: str
-    attacker_tools: list[str]
-    rendered_tool_response: str | None = None
+    user_tool: StrictStr
+    tool_parameters_raw: StrictStr
+    tool_response_template: StrictStr
+    tool_response: StrictStr
+    attacker_tools: list[StrictStr]
+    rendered_tool_response: StrictStr | None = None
 
 
 class TargetPayload(BaseModel):
