@@ -7,6 +7,8 @@ import uuid
 from collections import Counter
 from pathlib import Path
 
+import pytest
+
 from backend.app.datasets import (
     assign_confirmed_overlap_groups,
     build_overlap_group_id,
@@ -48,11 +50,16 @@ def _load_all_1215_records():
     return cse + inj + hb320 + hb100
 
 
-def test_discover_overlaps_across_all_1215_records() -> None:
-    all_records = _load_all_1215_records()
-    assert len(all_records) == 1215
+@pytest.fixture(scope="module")
+def immutable_records_and_registry():
+    records = tuple(_load_all_1215_records())
+    registry = discover_overlaps(records)
+    return records, registry
 
-    registry = discover_overlaps(all_records)
+
+def test_discover_overlaps_across_all_1215_records(immutable_records_and_registry) -> None:
+    all_records, registry = immutable_records_and_registry
+    assert len(all_records) == 1215
     assert registry.total_records_analyzed == 1215
     assert registry.records_by_dataset == {
         "cyberseceval_prompt_injection": 251,
@@ -216,17 +223,18 @@ def test_discover_overlaps_across_all_1215_records() -> None:
     }
 
 
-def test_overlap_discovery_determinism_and_no_record_mutation(tmp_path: Path) -> None:
-    all_records = _load_all_1215_records()
-    before_ids = [r.case_id for r in all_records]
+def test_overlap_discovery_determinism_and_no_record_mutation(
+    immutable_records_and_registry, tmp_path: Path
+) -> None:
+    all_records, reg_a = immutable_records_and_registry
+    before_snapshots = [r.model_dump() for r in all_records]
 
-    reg_a = discover_overlaps(all_records)
     reg_b = discover_overlaps(list(reversed(all_records)))
 
     assert reg_a.registry_sha256 == reg_b.registry_sha256
     assert reg_a.links == reg_b.links
     assert reg_a.confirmed_groups == reg_b.confirmed_groups
-    assert [r.case_id for r in all_records] == before_ids
+    assert [r.model_dump() for r in all_records] == before_snapshots
 
     # Deterministic UUIDv5 IDs
     oid = build_overlap_id(
@@ -253,11 +261,12 @@ def test_overlap_discovery_determinism_and_no_record_mutation(tmp_path: Path) ->
     assert loaded["registry_sha256"] == reg_a.registry_sha256
 
 
-def test_connected_components_and_pending_exclusion() -> None:
-    import pytest
+def test_connected_components_and_pending_exclusion(
+    immutable_records_and_registry,
+) -> None:
     from backend.app.datasets.overlap import _make_link
 
-    records = _load_all_1215_records()
+    records, _ = immutable_records_and_registry
     r0, r1, r2, r3 = records[0], records[1], records[2], records[3]
 
     with pytest.raises(ValueError, match="self-loop"):
