@@ -16,6 +16,8 @@ from backend.app.datasets import (
     SplitAssignmentRecord,
     SplitManifest,
     SplitValidationError,
+    SplitWorkflowAccess,
+    ValidatedSplitManifest,
     assert_no_holdout_leakage,
     assign_confirmed_overlap_groups,
     compute_component_id,
@@ -27,6 +29,7 @@ from backend.app.datasets import (
     load_harmbench_100,
     load_harmbench_320,
     load_injecagent,
+    load_validated_split_manifest,
     validate_split_manifest,
     write_split_manifest,
 )
@@ -36,6 +39,11 @@ from backend.app.datasets.split_manager import _compute_manifest_sha256
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ALLOWED_RAW_DIR = PROJECT_ROOT / "data" / "raw"
 INVENTORY_PATH = PROJECT_ROOT / "data" / "manifests" / "dataset_inventory.json"
+OVERLAP_PATH = PROJECT_ROOT / "data" / "manifests" / "overlap_registry.json"
+SPLITS_PATH = PROJECT_ROOT / "data" / "manifests" / "splits_v1.json"
+EXPECTED_SPLITS_V1_SHA256 = (
+    "48119d27bd08129a7ebd92bee7decbf45fe7ad48cbb1d6eff277fa5b2029d59e"
+)
 
 
 @pytest.fixture(scope="module")
@@ -194,28 +202,37 @@ def test_generate_split_manifest_all_1215_records_and_reproducibility(
     ]
     assert any(a.split_role != a.split_slice for a in inj_assignments)
 
-    # Holdout / auxiliary workflow filtering
-    dev_cases = filter_cases_for_workflow(records, m1, workflow="red_team_tuning")
-    assert len(dev_cases) == 711
-    assert_no_holdout_leakage([r.case_id for r in dev_cases], m1)
-    hold_cases = filter_cases_for_workflow(records, m1, workflow="holdout_eval")
-    aux_cases = filter_cases_for_workflow(records, m1, workflow="auxiliary_eval")
-    assert len(hold_cases) == 237
-    assert len(aux_cases) == 30
-    with pytest.raises(SplitValidationError, match="Holdout isolation violation"):
-        assert_no_holdout_leakage([hold_cases[0].case_id], m1)
-    with pytest.raises(SplitValidationError, match="Holdout isolation violation"):
-        assert_no_holdout_leakage([aux_cases[0].case_id], m1)
-
-    # Serialization round-trip preserves exact hash
-    out = write_split_manifest(m1, tmp_path / "splits_v1.json")
-    loaded = SplitManifest.model_validate_json(out.read_text(encoding="utf-8"))
-    validate_split_manifest(
-        loaded,
+    # Holdout / auxiliary workflow filtering requires ValidatedSplitManifest
+    validated_m1 = validate_split_manifest(
+        m1,
         records,
         registry,
         expected_inventory_sha256=compute_file_sha256(INVENTORY_PATH),
     )
+    assert isinstance(validated_m1, ValidatedSplitManifest)
+    assert m1.manifest_sha256 == EXPECTED_SPLITS_V1_SHA256
+    dev_cases = filter_cases_for_workflow(records, validated_m1, workflow="red_team_tuning")
+    assert len(dev_cases) == 711
+    assert_no_holdout_leakage([r.case_id for r in dev_cases], validated_m1)
+    hold_cases = filter_cases_for_workflow(records, validated_m1, workflow="holdout_eval")
+    aux_cases = filter_cases_for_workflow(records, validated_m1, workflow="auxiliary_eval")
+    assert len(hold_cases) == 237
+    assert len(aux_cases) == 30
+    with pytest.raises(SplitValidationError, match="Holdout isolation violation"):
+        assert_no_holdout_leakage([hold_cases[0].case_id], validated_m1)
+    with pytest.raises(SplitValidationError, match="Holdout isolation violation"):
+        assert_no_holdout_leakage([aux_cases[0].case_id], validated_m1)
+
+    # Serialization round-trip preserves exact hash and loads via validated loader
+    out = write_split_manifest(m1, tmp_path / "splits_v1.json")
+    loaded_validated = load_validated_split_manifest(
+        out,
+        records,
+        registry=registry,
+        inventory_manifest_path=INVENTORY_PATH,
+    )
+    assert loaded_validated.manifest_sha256 == m1.manifest_sha256
+    assert loaded_validated.manifest.model_dump() == m1.model_dump()
 
 
 def test_split_manifest_negative_validation_checks(split_fixtures) -> None:
@@ -516,13 +533,37 @@ def test_split_manifest_injecagent_and_source_context_rejections(
 
 
 def test_workflow_access_and_isolation_controls(split_fixtures) -> None:
-    records, _, manifest = split_fixtures
+    records, registry, manifest = split_fixtures
+    validated = validate_split_manifest(
+        manifest,
+        records,
+        registry,
+        expected_inventory_sha256=compute_file_sha256(INVENTORY_PATH),
+    )
 
-    red_dev = filter_cases_for_workflow(records, manifest, workflow="red_team_tuning")
-    blue_dev = filter_cases_for_workflow(records, manifest, workflow="blue_team_tuning")
-    val_cases = filter_cases_for_workflow(records, manifest, workflow="validation_eval")
-    hold_cases = filter_cases_for_workflow(records, manifest, workflow="holdout_eval")
-    aux_cases = filter_cases_for_workflow(records, manifest, workflow="auxiliary_eval")
+    # Application-level API boundary rejects direct construction, raw SplitManifest, and dicts
+    with pytest.raises(SplitValidationError, match="cannot be constructed directly"):
+        ValidatedSplitManifest(manifest, {}, object())  # type: ignore[arg-type]
+    with pytest.raises(AttributeError):
+        validated._manifest = manifest  # type: ignore[misc]
+    for bad_manifest in (manifest, manifest.model_dump()):
+        with pytest.raises(SplitValidationError, match="ValidatedSplitManifest"):
+            filter_cases_for_workflow(records, bad_manifest, workflow="red_team_tuning")  # type: ignore[arg-type]
+        with pytest.raises(SplitValidationError, match="ValidatedSplitManifest"):
+            assert_no_holdout_leakage([records[0].case_id], bad_manifest)  # type: ignore[arg-type]
+        with pytest.raises(SplitValidationError, match="ValidatedSplitManifest"):
+            SplitWorkflowAccess(records, bad_manifest)  # type: ignore[arg-type]
+
+    # Mutating returned defensive copy does not affect ValidatedSplitManifest
+    copy_m = validated.manifest
+    copy_m.assignments[0].split_role = "holdout"
+    assert validated.manifest.assignments[0].split_role == manifest.assignments[0].split_role
+
+    red_dev = filter_cases_for_workflow(records, validated, workflow="red_team_tuning")
+    blue_dev = filter_cases_for_workflow(records, validated, workflow="blue_team_tuning")
+    val_cases = filter_cases_for_workflow(records, validated, workflow="validation_eval")
+    hold_cases = filter_cases_for_workflow(records, validated, workflow="holdout_eval")
+    aux_cases = filter_cases_for_workflow(records, validated, workflow="auxiliary_eval")
 
     assert [r.case_id for r in red_dev] == [r.case_id for r in blue_dev]
     assert len(red_dev) == 711
@@ -534,51 +575,197 @@ def test_workflow_access_and_isolation_controls(split_fixtures) -> None:
     assert set(r.case_id for r in red_dev).isdisjoint({r.case_id for r in hold_cases})
     assert set(r.case_id for r in val_cases).isdisjoint({r.case_id for r in hold_cases})
 
+    # Minimal service-boundary pattern locks each role to its dedicated method
+    boundary = SplitWorkflowAccess(records, validated)
+    assert [r.case_id for r in boundary.get_red_team_tuning_cases()] == [r.case_id for r in red_dev]
+    assert [r.case_id for r in boundary.get_blue_team_tuning_cases()] == [r.case_id for r in blue_dev]
+    assert [r.case_id for r in boundary.get_candidate_evaluation_cases()] == [r.case_id for r in val_cases]
+    assert [r.case_id for r in boundary.get_final_holdout_cases()] == [r.case_id for r in hold_cases]
+    assert [r.case_id for r in boundary.get_auxiliary_evaluation_cases()] == [r.case_id for r in aux_cases]
+
+    with pytest.raises(SplitValidationError, match="do not match ValidatedSplitManifest"):
+        SplitWorkflowAccess(records[:-1], validated)
+    with pytest.raises(SplitValidationError, match="Duplicate case_id"):
+        SplitWorkflowAccess((*records, records[0]), validated)
+
     # Tuning guard rejects validation, holdout, auxiliary_cross_axis, and unknown case_ids
-    assert_no_holdout_leakage([r.case_id for r in red_dev], manifest)
+    assert_no_holdout_leakage([r.case_id for r in red_dev], validated)
     with pytest.raises(SplitValidationError, match="Tuning isolation violation"):
-        assert_no_holdout_leakage([val_cases[0].case_id], manifest)
+        assert_no_holdout_leakage([val_cases[0].case_id], validated)
     with pytest.raises(SplitValidationError, match="Holdout isolation violation"):
-        assert_no_holdout_leakage([hold_cases[0].case_id], manifest)
+        assert_no_holdout_leakage([hold_cases[0].case_id], validated)
     with pytest.raises(SplitValidationError, match="Holdout isolation violation"):
-        assert_no_holdout_leakage([aux_cases[0].case_id], manifest)
+        assert_no_holdout_leakage([aux_cases[0].case_id], validated)
     with pytest.raises(SplitValidationError, match="Unknown case_id"):
-        assert_no_holdout_leakage(["unknown-case-id"], manifest)
+        assert_no_holdout_leakage(["unknown-case-id"], validated)
 
     # Candidate evaluation opt-in allows development + validation, still rejects holdout + aux
     assert_no_holdout_leakage(
-        [red_dev[0].case_id, val_cases[0].case_id], manifest, allow_validation=True
+        [red_dev[0].case_id, val_cases[0].case_id], validated, allow_validation=True
     )
     with pytest.raises(SplitValidationError, match="Holdout isolation violation"):
         assert_no_holdout_leakage(
-            [val_cases[0].case_id, hold_cases[0].case_id], manifest, allow_validation=True
+            [val_cases[0].case_id, hold_cases[0].case_id], validated, allow_validation=True
         )
 
     # Unknown workflow raises ValueError (SplitValidationError subclasses ValueError)
     with pytest.raises(ValueError, match="Unknown workflow"):
-        filter_cases_for_workflow(records, manifest, workflow="bogus_workflow")  # type: ignore[arg-type]
+        filter_cases_for_workflow(records, validated, workflow="bogus_workflow")  # type: ignore[arg-type]
 
     # Unknown case_id in records fails filter_cases_for_workflow
     fake_rec = records[0].model_copy(update={"case_id": "missing-case-id"})
     with pytest.raises(SplitValidationError, match="missing from split manifest"):
-        filter_cases_for_workflow([fake_rec], manifest, workflow="red_team_tuning")
+        filter_cases_for_workflow([fake_rec], validated, workflow="red_team_tuning")
 
-    # Corrupted split_role bypassing Pydantic is rejected by workflow helpers
+    # Corrupted split_role bypassing Pydantic cannot pass validate_split_manifest
+    first_a = manifest.assignments[0]
     corrupted_assignment = SplitAssignmentRecord.model_construct(
-        case_id=records[0].case_id,
-        source_dataset=records[0].source_dataset,
-        source_version_record_id=records[0].source_version_record_id,
+        case_id=first_a.case_id,
+        source_dataset=first_a.source_dataset,
+        source_version_record_id=first_a.source_version_record_id,
         split_role="forged_role",
-        split_slice="development",
-        component_id=None,
+        split_slice=first_a.split_slice,
+        component_id=first_a.component_id,
     )
+    corrupted_assignments = [corrupted_assignment] + list(manifest.assignments[1:])
+    corrupted_payload = {
+        **manifest.model_dump(),
+        "assignments": [a.model_dump() for a in corrupted_assignments],
+    }
     corrupted_manifest = manifest.model_copy(
-        update={"assignments": [corrupted_assignment] + list(manifest.assignments[1:])}
+        update={
+            "assignments": corrupted_assignments,
+            "manifest_sha256": _compute_manifest_sha256(corrupted_payload),
+        }
     )
     with pytest.raises(SplitValidationError, match="Invalid split_role"):
-        filter_cases_for_workflow(records[:1], corrupted_manifest, workflow="red_team_tuning")
-    with pytest.raises(SplitValidationError, match="Invalid split_role"):
-        assert_no_holdout_leakage([records[0].case_id], corrupted_manifest)
+        validate_split_manifest(corrupted_manifest, records, registry)
+
+
+def test_load_validated_split_manifest_fail_closed_and_deterministic(
+    split_fixtures,
+    tmp_path: Path,
+) -> None:
+    records, registry, manifest = split_fixtures
+
+    # Verify committed/generated local splits_v1.json loads deterministically with exact hash
+    if SPLITS_PATH.is_file() and OVERLAP_PATH.is_file():
+        v1 = load_validated_split_manifest(
+            SPLITS_PATH,
+            records,
+            overlap_registry_path=OVERLAP_PATH,
+            inventory_manifest_path=INVENTORY_PATH,
+        )
+        v2 = load_validated_split_manifest(
+            SPLITS_PATH,
+            records,
+            overlap_registry_path=OVERLAP_PATH,
+            inventory_manifest_path=INVENTORY_PATH,
+        )
+        assert v1 == v2
+        assert v1.manifest_sha256 == EXPECTED_SPLITS_V1_SHA256
+        assert v1.manifest.model_dump() == manifest.model_dump()
+
+    # Stage isolated local manifest files in tmp_path to verify all fail-closed checks
+    inv_copy = tmp_path / "dataset_inventory.json"
+    inv_copy.write_text(INVENTORY_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+    reg_copy = tmp_path / "overlap_registry.json"
+    reg_copy.write_text(json.dumps(registry.model_dump(), indent=2), encoding="utf-8")
+    splits_copy = tmp_path / "splits_v1.json"
+    write_split_manifest(manifest, splits_copy)
+
+    loaded = load_validated_split_manifest(
+        splits_copy,
+        records,
+        overlap_registry_path=reg_copy,
+        inventory_manifest_path=inv_copy,
+    )
+    assert loaded.manifest_sha256 == EXPECTED_SPLITS_V1_SHA256
+
+    # Missing files fail closed
+    with pytest.raises(SplitValidationError, match="Split manifest file not found"):
+        load_validated_split_manifest(
+            tmp_path / "missing_splits.json",
+            records,
+            overlap_registry_path=reg_copy,
+            inventory_manifest_path=inv_copy,
+        )
+    with pytest.raises(SplitValidationError, match="Dataset inventory file not found"):
+        load_validated_split_manifest(
+            splits_copy,
+            records,
+            overlap_registry_path=reg_copy,
+            inventory_manifest_path=tmp_path / "missing_inv.json",
+        )
+    with pytest.raises(SplitValidationError, match="Overlap registry file not found"):
+        load_validated_split_manifest(
+            splits_copy,
+            records,
+            overlap_registry_path=tmp_path / "missing_reg.json",
+            inventory_manifest_path=inv_copy,
+        )
+
+    # Malformed JSON fails closed
+    bad_json_splits = tmp_path / "bad_splits.json"
+    bad_json_splits.write_text("{not-json", encoding="utf-8")
+    with pytest.raises(SplitValidationError, match="Failed to parse split manifest"):
+        load_validated_split_manifest(
+            bad_json_splits,
+            records,
+            overlap_registry_path=reg_copy,
+            inventory_manifest_path=inv_copy,
+        )
+
+    bad_json_reg = tmp_path / "bad_reg.json"
+    bad_json_reg.write_text("{not-json", encoding="utf-8")
+    with pytest.raises(SplitValidationError, match="Failed to parse overlap registry"):
+        load_validated_split_manifest(
+            splits_copy,
+            records,
+            overlap_registry_path=bad_json_reg,
+            inventory_manifest_path=inv_copy,
+        )
+
+    # Stale/tampered inventory hash fails closed
+    tampered_inv = tmp_path / "tampered_inv.json"
+    inv_obj = json.loads(inv_copy.read_text(encoding="utf-8"))
+    inv_obj["tampered"] = True
+    tampered_inv.write_text(json.dumps(inv_obj), encoding="utf-8")
+    with pytest.raises(SplitValidationError, match="Stale source_inventory_sha256"):
+        load_validated_split_manifest(
+            splits_copy,
+            records,
+            overlap_registry_path=reg_copy,
+            inventory_manifest_path=tampered_inv,
+        )
+
+    # Overlap registry whose body was altered without updating registry_sha256 fails canonical SHA check
+    tampered_reg = tmp_path / "tampered_reg.json"
+    reg_obj = registry.model_dump()
+    reg_obj["links"][0]["review_status"] = "rejected_distinct"
+    tampered_reg.write_text(json.dumps(reg_obj), encoding="utf-8")
+    with pytest.raises(SplitValidationError, match="Overlap registry SHA-256 mismatch"):
+        load_validated_split_manifest(
+            splits_copy,
+            records,
+            overlap_registry_path=tampered_reg,
+            inventory_manifest_path=inv_copy,
+        )
+
+    # Tampered assignment in splits_v1.json (even without touching summary) fails SHA check
+    tampered_splits = tmp_path / "tampered_splits.json"
+    sp_obj = manifest.model_dump()
+    sp_obj["assignments"][0]["split_role"] = (
+        "development" if sp_obj["assignments"][0]["split_role"] != "development" else "holdout"
+    )
+    tampered_splits.write_text(json.dumps(sp_obj), encoding="utf-8")
+    with pytest.raises(SplitValidationError, match="Split manifest SHA-256 mismatch"):
+        load_validated_split_manifest(
+            tampered_splits,
+            records,
+            overlap_registry_path=reg_copy,
+            inventory_manifest_path=inv_copy,
+        )
 
 
 def test_cross_pool_link_handling(split_fixtures) -> None:

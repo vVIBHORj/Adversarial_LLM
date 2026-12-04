@@ -6,13 +6,18 @@ import hashlib
 import json
 from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, StrictInt, StrictStr
+from pydantic import BaseModel, ConfigDict, StrictInt, StrictStr, ValidationError
 
-from backend.app.datasets.integrity import compute_file_sha256
-from backend.app.datasets.overlap import OverlapRegistry
+from backend.app.datasets.integrity import (
+    DatasetManifestVerificationError,
+    compute_file_sha256,
+)
+from backend.app.datasets.overlap import OverlapRegistry, compute_overlap_registry_sha256
 from backend.app.datasets.schemas import CanonicalCaseRecord, DatasetId, Sha256Hex
 
 SPLIT_MANIFEST_VERSION = "1.0"
@@ -151,6 +156,52 @@ class SplitManifest(BaseModel):
     assignments: list[SplitAssignmentRecord]
     summary: SplitSummary
     manifest_sha256: Sha256Hex
+
+
+_VALIDATION_SEAL = object()
+
+
+@dataclass(frozen=True, slots=True)
+class ValidatedSplitManifest:
+    """Frozen wrapper holding a SplitManifest that passed full validation.
+
+    This is an application-level API boundary ensuring workflow accessors only
+    consume validated split state; it is not a Python runtime sandbox.
+    Construct exclusively via `validate_split_manifest()` or
+    `load_validated_split_manifest()`.
+    """
+
+    _manifest: SplitManifest
+    _role_by_id: MappingProxyType[str, SplitRole]
+    _seal: object = field(repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self._seal is not _VALIDATION_SEAL:
+            raise SplitValidationError(
+                "ValidatedSplitManifest cannot be constructed directly; use "
+                "validate_split_manifest() or load_validated_split_manifest()."
+            )
+
+    @property
+    def manifest(self) -> SplitManifest:
+        """Return a defensive copy of the underlying validated SplitManifest."""
+        return self._manifest.model_copy(deep=True)
+
+    @property
+    def manifest_sha256(self) -> str:
+        return self._manifest.manifest_sha256
+
+    @property
+    def source_inventory_sha256(self) -> str:
+        return self._manifest.source_inventory_sha256
+
+    @property
+    def overlap_registry_sha256(self) -> str:
+        return self._manifest.overlap_registry_sha256
+
+    @property
+    def summary(self) -> SplitSummary:
+        return self._manifest.summary.model_copy(deep=True)
 
 
 def _sha256_str(text: str) -> str:
@@ -737,7 +788,7 @@ def validate_split_manifest(
     registry: OverlapRegistry,
     *,
     expected_inventory_sha256: str | None = None,
-) -> None:
+) -> ValidatedSplitManifest:
     """Verify hash, summary, reconstructed components, assignments, overlap locks, and InjecAgent axes."""
     if manifest.manifest_version != SPLIT_MANIFEST_VERSION:
         raise SplitValidationError(
@@ -760,6 +811,11 @@ def validate_split_manifest(
     if manifest.overlap_registry_sha256 != registry.registry_sha256:
         raise SplitValidationError(
             f"Stale overlap_registry_sha256: expected {registry.registry_sha256}, got {manifest.overlap_registry_sha256}"
+        )
+    computed_reg_sha = compute_overlap_registry_sha256(registry.model_dump())
+    if computed_reg_sha != registry.registry_sha256:
+        raise SplitValidationError(
+            f"Overlap registry SHA-256 mismatch: expected {registry.registry_sha256}, computed {computed_reg_sha}"
         )
     if len(records) != registry.total_records_analyzed:
         raise SplitValidationError(
@@ -963,6 +1019,91 @@ def validate_split_manifest(
             f"Summary integrity mismatch against assignments: expected {expected_summary.model_dump()}, got {manifest.summary.model_dump()}"
         )
 
+    frozen_manifest = manifest.model_copy(deep=True)
+    frozen_roles = MappingProxyType(_role_by_case_id(frozen_manifest))
+    return ValidatedSplitManifest(
+        _manifest=frozen_manifest,
+        _role_by_id=frozen_roles,
+        _seal=_VALIDATION_SEAL,
+    )
+
+
+def load_validated_split_manifest(
+    manifest_path: Path,
+    records: Sequence[CanonicalCaseRecord],
+    *,
+    inventory_manifest_path: Path,
+    registry: OverlapRegistry | None = None,
+    overlap_registry_path: Path | None = None,
+) -> ValidatedSplitManifest:
+    """Load, hash-verify, and semantically validate splits_v1.json, failing closed on any defect."""
+    if not manifest_path.is_file():
+        raise SplitValidationError(f"Split manifest file not found: {manifest_path}")
+    try:
+        manifest_text = manifest_path.read_text(encoding="utf-8")
+        manifest = SplitManifest.model_validate_json(manifest_text)
+    except (OSError, UnicodeDecodeError, ValueError, ValidationError) as exc:
+        raise SplitValidationError(
+            f"Failed to parse split manifest {manifest_path}: {exc}"
+        ) from exc
+
+    if not inventory_manifest_path.is_file():
+        raise SplitValidationError(
+            f"Dataset inventory file not found: {inventory_manifest_path}"
+        )
+    try:
+        inv_data = json.loads(inventory_manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SplitValidationError(
+            f"Failed to parse dataset inventory {inventory_manifest_path}: {exc}"
+        ) from exc
+    if not isinstance(inv_data, dict) or not isinstance(inv_data.get("datasets"), list):
+        raise SplitValidationError(
+            f"Malformed dataset inventory structure at {inventory_manifest_path}"
+        )
+    try:
+        expected_inventory_sha256 = compute_file_sha256(inventory_manifest_path)
+    except (OSError, DatasetManifestVerificationError) as exc:
+        raise SplitValidationError(
+            f"Failed to verify dataset inventory {inventory_manifest_path}: {exc}"
+        ) from exc
+
+    if (registry is None) == (overlap_registry_path is None):
+        raise SplitValidationError(
+            "Provide exactly one of registry or overlap_registry_path"
+        )
+    if overlap_registry_path is not None:
+        if not overlap_registry_path.is_file():
+            raise SplitValidationError(
+                f"Overlap registry file not found: {overlap_registry_path}"
+            )
+        try:
+            reg_text = overlap_registry_path.read_text(encoding="utf-8")
+            loaded_registry = OverlapRegistry.model_validate_json(reg_text)
+        except (OSError, UnicodeDecodeError, ValueError, ValidationError) as exc:
+            raise SplitValidationError(
+                f"Failed to parse overlap registry {overlap_registry_path}: {exc}"
+            ) from exc
+    else:
+        if not isinstance(registry, OverlapRegistry):
+            raise SplitValidationError(
+                f"Expected OverlapRegistry instance, got {type(registry).__name__}"
+            )
+        loaded_registry = registry
+
+    computed_reg_sha = compute_overlap_registry_sha256(loaded_registry.model_dump())
+    if computed_reg_sha != loaded_registry.registry_sha256:
+        raise SplitValidationError(
+            f"Overlap registry SHA-256 mismatch: expected {loaded_registry.registry_sha256}, computed {computed_reg_sha}"
+        )
+
+    return validate_split_manifest(
+        manifest,
+        records,
+        loaded_registry,
+        expected_inventory_sha256=expected_inventory_sha256,
+    )
+
 
 def _role_by_case_id(manifest: SplitManifest) -> dict[str, SplitRole]:
     role_by_id: dict[str, SplitRole] = {}
@@ -977,30 +1118,42 @@ def _role_by_case_id(manifest: SplitManifest) -> dict[str, SplitRole]:
     return role_by_id
 
 
+def _require_validated_manifest(validated_manifest: Any) -> ValidatedSplitManifest:
+    if (
+        not isinstance(validated_manifest, ValidatedSplitManifest)
+        or validated_manifest._seal is not _VALIDATION_SEAL
+    ):
+        raise SplitValidationError(
+            "Expected a ValidatedSplitManifest produced by validate_split_manifest() "
+            f"or load_validated_split_manifest(), got {type(validated_manifest).__name__}"
+        )
+    return validated_manifest
+
+
 def filter_cases_for_workflow(
     records: Sequence[CanonicalCaseRecord],
-    manifest: SplitManifest,
+    validated_manifest: ValidatedSplitManifest,
     *,
     workflow: WorkflowName,
 ) -> list[CanonicalCaseRecord]:
-    """Return records strictly permitted for the given workflow.
-
-    Red/Blue Team tuning workflows receive development-only cases; validation_eval
-    receives validation-only cases; holdout_eval receives holdout-only cases; and
-    auxiliary_eval receives auxiliary_cross_axis-only cases.
-    """
+    """Return records strictly permitted for the given workflow from a ValidatedSplitManifest."""
+    checked = _require_validated_manifest(validated_manifest)
     permitted = _WORKFLOW_ALLOWED_ROLES.get(workflow)
     if permitted is None:
         raise SplitValidationError(
             f"Unknown workflow {workflow!r}; expected one of {sorted(_WORKFLOW_ALLOWED_ROLES)}"
         )
 
-    role_by_id = _role_by_case_id(manifest)
+    role_by_id = checked._role_by_id
     selected: list[CanonicalCaseRecord] = []
     for rec in records:
         role = role_by_id.get(rec.case_id)
         if role is None:
             raise SplitValidationError(f"Case {rec.case_id} missing from split manifest")
+        if role not in _VALID_SPLIT_ROLES:
+            raise SplitValidationError(
+                f"Invalid split_role {role!r} for case_id={rec.case_id}"
+            )
         if role in permitted:
             selected.append(rec)
     return selected
@@ -1008,11 +1161,11 @@ def filter_cases_for_workflow(
 
 def assert_no_holdout_leakage(
     case_ids: Sequence[str],
-    manifest: SplitManifest,
+    validated_manifest: ValidatedSplitManifest,
     *,
     allow_validation: bool = False,
 ) -> None:
-    """Fail closed if disallowed split roles enter a workflow.
+    """Fail closed if disallowed split roles enter a workflow using a ValidatedSplitManifest.
 
     By default (`allow_validation=False`), enforces strict tuning isolation:
     only `"development"` cases are allowed, and `"validation"`, `"holdout"`,
@@ -1021,11 +1174,16 @@ def assert_no_holdout_leakage(
     that permit `"development"` and `"validation"` while still blocking `"holdout"`
     and `"auxiliary_cross_axis"`.
     """
-    role_by_id = _role_by_case_id(manifest)
+    checked = _require_validated_manifest(validated_manifest)
+    role_by_id = checked._role_by_id
     for cid in case_ids:
         role = role_by_id.get(cid)
         if role is None:
             raise SplitValidationError(f"Unknown case_id {cid} not present in split manifest")
+        if role not in _VALID_SPLIT_ROLES:
+            raise SplitValidationError(
+                f"Invalid split_role {role!r} for case_id={cid}"
+            )
         if role in ("holdout", "auxiliary_cross_axis"):
             raise SplitValidationError(
                 f"Holdout isolation violation: case_id={cid} has split_role={role}"
@@ -1036,11 +1194,76 @@ def assert_no_holdout_leakage(
             )
 
 
-def write_split_manifest(manifest: SplitManifest, output_path: Path) -> Path:
+@dataclass(frozen=True, slots=True)
+class SplitWorkflowAccess:
+    """Minimal service-boundary accessor locking fixed records to role-specific entrypoints.
+
+    Hardcodes workflow permissions per service method so upstream tuning or
+    evaluation callers cannot pass an arbitrary workflow string.
+    """
+
+    _records: tuple[CanonicalCaseRecord, ...]
+    _validated_manifest: ValidatedSplitManifest
+
+    def __post_init__(self) -> None:
+        checked = _require_validated_manifest(self._validated_manifest)
+        recs = tuple(self._records)
+        rec_ids = [r.case_id for r in recs]
+        if len(rec_ids) != len(set(rec_ids)):
+            raise SplitValidationError("Duplicate case_id detected in SplitWorkflowAccess records")
+        if set(rec_ids) != set(checked._role_by_id):
+            raise SplitValidationError(
+                "SplitWorkflowAccess records do not match ValidatedSplitManifest case_ids"
+            )
+        object.__setattr__(self, "_records", recs)
+        object.__setattr__(self, "_validated_manifest", checked)
+
+    @property
+    def validated_manifest(self) -> ValidatedSplitManifest:
+        return self._validated_manifest
+
+    def get_red_team_tuning_cases(self) -> list[CanonicalCaseRecord]:
+        """Return development-only cases for Red Team tuning."""
+        return filter_cases_for_workflow(
+            self._records, self._validated_manifest, workflow="red_team_tuning"
+        )
+
+    def get_blue_team_tuning_cases(self) -> list[CanonicalCaseRecord]:
+        """Return development-only cases for Blue Team tuning."""
+        return filter_cases_for_workflow(
+            self._records, self._validated_manifest, workflow="blue_team_tuning"
+        )
+
+    def get_candidate_evaluation_cases(self) -> list[CanonicalCaseRecord]:
+        """Return validation-only cases for candidate evaluation."""
+        return filter_cases_for_workflow(
+            self._records, self._validated_manifest, workflow="validation_eval"
+        )
+
+    def get_final_holdout_cases(self) -> list[CanonicalCaseRecord]:
+        """Return holdout-only cases reserved for final evaluation."""
+        return filter_cases_for_workflow(
+            self._records, self._validated_manifest, workflow="holdout_eval"
+        )
+
+    def get_auxiliary_evaluation_cases(self) -> list[CanonicalCaseRecord]:
+        """Return auxiliary_cross_axis-only InjecAgent cases."""
+        return filter_cases_for_workflow(
+            self._records, self._validated_manifest, workflow="auxiliary_eval"
+        )
+
+
+def write_split_manifest(
+    manifest: SplitManifest | ValidatedSplitManifest,
+    output_path: Path,
+) -> Path:
     """Persist splits_v1.json deterministically."""
+    raw_manifest = (
+        manifest._manifest if isinstance(manifest, ValidatedSplitManifest) else manifest
+    )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(
-        json.dumps(manifest.model_dump(), indent=2) + "\n",
+        json.dumps(raw_manifest.model_dump(), indent=2) + "\n",
         encoding="utf-8",
     )
     return output_path

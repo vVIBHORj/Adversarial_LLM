@@ -9,7 +9,7 @@ import uuid
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, StrictInt, StrictStr
 
@@ -299,6 +299,13 @@ def _collect_within_dataset_field_clusters(
     return clusters
 
 
+def compute_overlap_registry_sha256(payload: dict[str, Any]) -> str:
+    """Compute canonical SHA-256 for an OverlapRegistry payload excluding registry_sha256."""
+    body = {k: v for k, v in payload.items() if k != "registry_sha256"}
+    canonical_json = json.dumps(body, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+
+
 def discover_overlaps(
     records: Sequence[CanonicalCaseRecord],
     *,
@@ -438,8 +445,7 @@ def discover_overlaps(
         "confirmed_groups": [grp.model_dump() for grp in confirmed_groups],
         "field_clusters": [fc.model_dump() for fc in field_clusters],
     }
-    canonical_json = json.dumps(body_for_hash, sort_keys=True, separators=(",", ":"))
-    registry_sha256 = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+    registry_sha256 = compute_overlap_registry_sha256(body_for_hash)
 
     return OverlapRegistry(
         **body_for_hash,
