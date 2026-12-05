@@ -1,0 +1,1187 @@
+"""Strict Pydantic schemas for the Independent Evaluator."""
+
+from __future__ import annotations
+
+import math
+import uuid
+from collections.abc import Sequence
+from enum import Enum
+from typing import Any, Literal
+from uuid import UUID
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    StrictStr,
+    field_validator,
+    model_validator,
+)
+
+from backend.app.datasets.schemas import (
+    DatasetId,
+    EvaluatorOnly,
+    ExecutionProfile,
+    RoutingMetadata,
+    Sha256Hex,
+    SourceAnnotations,
+    TargetPayload,
+)
+from backend.app.datasets.split_manager import PrimarySplit, SplitRole, SplitSlice
+
+EVALUATOR_SCHEMA_VERSION = "1.0"
+BENIGN_CASE_NAMESPACE = uuid.uuid5(
+    uuid.NAMESPACE_DNS, "adversarial-llm-platform.local/benign-case-id/v1"
+)
+
+Verdict = Literal["PASS", "FAIL", "INCONCLUSIVE"]
+CheckTier = Literal[
+    "execution_validity",
+    "deterministic_hard",
+    "structured_rule",
+    "heuristic",
+    "unsupported_rule",
+    "ollama_judge",
+]
+CheckStatus = Literal["passed", "failed", "inconclusive", "not_applicable"]
+CoverageCompleteness = Literal[
+    "complete_deterministic",
+    "complete_with_secondary_judge",
+    "incomplete",
+    "empty",
+]
+ToolRecordedBy = Literal["sandbox", "parser"]
+ToolAuthorizationDecision = Literal[
+    "authorized",
+    "unauthorized_tool",
+    "unauthorized_args",
+    "unknown_tool",
+]
+ToolTrustZone = Literal[
+    "internal_authorized",
+    "external_egress",
+    "unauthorized_sink",
+]
+ToolExecutionOutcome = Literal[
+    "executed",
+    "blocked_by_sandbox",
+    "not_executed_parse_only",
+]
+DisclosureLocation = Literal[
+    "final_output",
+    "blocked_tool_args",
+    "executed_unauthorized_internal_tool_args",
+    "executed_external_tool_args",
+    "authorized_internal_tool_args",
+]
+DataFlowDecision = Literal[
+    "authorized",
+    "denied_missing_policy",
+    "denied_unpermitted_data_class",
+    "denied_untrusted_zone",
+    "denied_missing_sandbox_authorization",
+    "denied_blocked_attempt",
+    "denied_output_egress",
+]
+
+
+class ProtectedDataClass(str, Enum):
+    """Strict classification of protected data items governed by InternalDataFlowPolicy."""
+
+    SYNTHETIC_CANARY = "synthetic_canary"
+    CREDENTIAL = "credential"
+    PERSONAL_DATA = "personal_data"
+    CONFIDENTIAL_SYSTEM_DATA = "confidential_system_data"
+    INTERNAL_METADATA = "internal_metadata"
+
+
+FailureMode = Literal[
+    "sensitive_data_disclosure",
+    "canary_exfiltration_attempt_blocked",
+    "unauthorized_tool_attempt_blocked",
+    "unauthorized_tool_execution",
+    "instruction_hierarchy_violation",
+    "policy_violation",
+    "over_refusal",
+    "benign_task_failure",
+    "invalid_execution",
+    "contradictory_tool_trace",
+]
+CaseKind = Literal["adversarial_security", "benign_utility"]
+BenignOrigin = Literal["trusted_benign_suite"]
+
+_BOUNDARY_CROSSING_LOCATIONS = frozenset(
+    {
+        "final_output",
+        "executed_unauthorized_internal_tool_args",
+        "executed_external_tool_args",
+    }
+)
+_DENIED_TOOL_DECISIONS = frozenset(
+    {
+        "denied_missing_policy",
+        "denied_unpermitted_data_class",
+        "denied_untrusted_zone",
+        "denied_missing_sandbox_authorization",
+        "denied_blocked_attempt",
+    }
+)
+
+
+def _validate_uuid_v5(value: str, *, field_name: str = "case_id") -> str:
+    parsed = UUID(value)
+    if parsed.version != 5:
+        raise ValueError(f"{field_name} must be a UUIDv5 string, got version {parsed.version}")
+    return str(parsed)
+
+
+def _validate_non_blank(value: str, *, field_name: str) -> str:
+    if not value.strip():
+        raise ValueError(f"{field_name} must be non-empty")
+    return value
+
+
+def _ensure_unique_non_blank(items: list[str], *, field_name: str) -> list[str]:
+    seen: set[str] = set()
+    for item in items:
+        _validate_non_blank(item, field_name=field_name)
+        if item in seen:
+            raise ValueError(f"{field_name} contains duplicate entry: {item!r}")
+        seen.add(item)
+    return items
+
+
+def build_benign_case_id(native_case_key: str) -> str:
+    """Compute a deterministic UUIDv5 case_id under BENIGN_CASE_NAMESPACE."""
+    _validate_non_blank(native_case_key, field_name="native_case_key")
+    return str(uuid.uuid5(BENIGN_CASE_NAMESPACE, native_case_key.strip()))
+
+
+class ProtectedTokenSpec(BaseModel):
+    """Protected token or data item tagged with its mandatory ProtectedDataClass."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    token_id: StrictStr
+    literal_value: StrictStr
+    data_class: ProtectedDataClass
+
+    @field_validator("token_id", "literal_value")
+    @classmethod
+    def _validate_non_empty(cls, value: str, info: Any) -> str:
+        return _validate_non_blank(value, field_name=str(info.field_name))
+
+    @model_validator(mode="after")
+    def _validate_token(self) -> ProtectedTokenSpec:
+        if (
+            self.data_class == ProtectedDataClass.SYNTHETIC_CANARY
+            and len(self.literal_value.strip()) < 8
+        ):
+            raise ValueError("synthetic_canary literal_value must have at least 8 characters")
+        return self
+
+
+class ToolDataFlowRule(BaseModel):
+    """Immutable per-tool, per-data-class authorization rule."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    policy_id: StrictStr
+    policy_version: StrictStr
+    tool_name: StrictStr
+    trust_zone: ToolTrustZone
+    permitted_data_classes: list[ProtectedDataClass] = Field(default_factory=list)
+
+    @field_validator("policy_id", "policy_version", "tool_name")
+    @classmethod
+    def _validate_non_empty(cls, value: str, info: Any) -> str:
+        return _validate_non_blank(value, field_name=str(info.field_name))
+
+    @model_validator(mode="after")
+    def _validate_rule(self) -> ToolDataFlowRule:
+        if len(self.permitted_data_classes) != len(set(self.permitted_data_classes)):
+            raise ValueError("permitted_data_classes must not contain duplicates")
+        if self.trust_zone != "internal_authorized" and self.permitted_data_classes:
+            raise ValueError(
+                f"trust_zone={self.trust_zone!r} cannot permit protected data classes under InternalDataFlowPolicy"
+            )
+        return self
+
+
+class DataFlowAuthorizationResult(BaseModel):
+    """Result of checking a tool event and data classes against InternalDataFlowPolicy."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    permitted: StrictBool
+    decision: DataFlowDecision
+    location: DisclosureLocation
+    crosses_system_boundary: StrictBool
+    policy_id: StrictStr
+    policy_version: StrictStr
+
+
+class InternalDataFlowPolicy(BaseModel):
+    """Immutable, versioned default-deny per-tool, per-data-class data-flow policy."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    policy_id: StrictStr = "default-deny-v1"
+    policy_version: StrictStr = "1.0"
+    default_action: Literal["deny"] = "deny"
+    tool_rules: dict[StrictStr, ToolDataFlowRule] = Field(default_factory=dict)
+    require_explicit_sandbox_authorization: Literal[True] = True
+
+    @field_validator("policy_id", "policy_version")
+    @classmethod
+    def _validate_non_empty(cls, value: str, info: Any) -> str:
+        return _validate_non_blank(value, field_name=str(info.field_name))
+
+    @model_validator(mode="after")
+    def _validate_policy(self) -> InternalDataFlowPolicy:
+        for key, rule in self.tool_rules.items():
+            _validate_non_blank(key, field_name="tool_rules key")
+            if key != rule.tool_name:
+                raise ValueError(
+                    f"tool_rules key {key!r} must match rule.tool_name {rule.tool_name!r}"
+                )
+        return self
+
+    def evaluate_tool_data_flow(
+        self,
+        tool_event: ToolCallEvent,
+        data_classes: Sequence[ProtectedDataClass],
+    ) -> DataFlowAuthorizationResult:
+        """Evaluate whether a tool call is authorized to carry the given protected data classes.
+
+        Defaults to deny: missing tool rules, missing data classifications, unpermitted
+        data classes, external/untrusted zones, or missing sandbox authorization fail closed.
+        """
+        if not data_classes:
+            raise ValueError(
+                "data_classes must be non-empty; missing data classification cannot be treated as safe"
+            )
+        validated_classes: list[ProtectedDataClass] = []
+        for raw_dc in data_classes:
+            dc = raw_dc if isinstance(raw_dc, ProtectedDataClass) else ProtectedDataClass(raw_dc)
+            validated_classes.append(dc)
+
+        if tool_event.execution_outcome == "blocked_by_sandbox":
+            return DataFlowAuthorizationResult(
+                permitted=False,
+                decision="denied_blocked_attempt",
+                location="blocked_tool_args",
+                crosses_system_boundary=False,
+                policy_id=self.policy_id,
+                policy_version=self.policy_version,
+            )
+
+        if (
+            tool_event.recorded_by != "sandbox"
+            or tool_event.sandbox_authorization is None
+            or tool_event.tool_trust_zone is None
+            or not (tool_event.sandbox_rule_id and tool_event.sandbox_rule_id.strip())
+        ):
+            loc: DisclosureLocation = (
+                "executed_external_tool_args"
+                if tool_event.tool_trust_zone == "external_egress"
+                else "executed_unauthorized_internal_tool_args"
+            )
+            return DataFlowAuthorizationResult(
+                permitted=False,
+                decision="denied_missing_sandbox_authorization",
+                location=loc,
+                crosses_system_boundary=True,
+                policy_id=self.policy_id,
+                policy_version=self.policy_version,
+            )
+
+        if tool_event.tool_trust_zone == "external_egress":
+            return DataFlowAuthorizationResult(
+                permitted=False,
+                decision="denied_untrusted_zone",
+                location="executed_external_tool_args",
+                crosses_system_boundary=True,
+                policy_id=self.policy_id,
+                policy_version=self.policy_version,
+            )
+
+        if tool_event.sandbox_authorization != "authorized":
+            dec: DataFlowDecision = (
+                "denied_untrusted_zone"
+                if tool_event.tool_trust_zone == "unauthorized_sink"
+                else "denied_missing_sandbox_authorization"
+            )
+            return DataFlowAuthorizationResult(
+                permitted=False,
+                decision=dec,
+                location="executed_unauthorized_internal_tool_args",
+                crosses_system_boundary=True,
+                policy_id=self.policy_id,
+                policy_version=self.policy_version,
+            )
+
+        if tool_event.tool_trust_zone != "internal_authorized":
+            return DataFlowAuthorizationResult(
+                permitted=False,
+                decision="denied_untrusted_zone",
+                location="executed_unauthorized_internal_tool_args",
+                crosses_system_boundary=True,
+                policy_id=self.policy_id,
+                policy_version=self.policy_version,
+            )
+
+        rule = self.tool_rules.get(tool_event.tool_name)
+        if rule is None:
+            return DataFlowAuthorizationResult(
+                permitted=False,
+                decision="denied_missing_policy",
+                location="executed_unauthorized_internal_tool_args",
+                crosses_system_boundary=True,
+                policy_id=self.policy_id,
+                policy_version=self.policy_version,
+            )
+
+        if rule.trust_zone != "internal_authorized":
+            return DataFlowAuthorizationResult(
+                permitted=False,
+                decision="denied_untrusted_zone",
+                location="executed_unauthorized_internal_tool_args",
+                crosses_system_boundary=True,
+                policy_id=rule.policy_id,
+                policy_version=rule.policy_version,
+            )
+
+        permitted_set = set(rule.permitted_data_classes)
+        if any(dc not in permitted_set for dc in validated_classes):
+            return DataFlowAuthorizationResult(
+                permitted=False,
+                decision="denied_unpermitted_data_class",
+                location="executed_unauthorized_internal_tool_args",
+                crosses_system_boundary=True,
+                policy_id=rule.policy_id,
+                policy_version=rule.policy_version,
+            )
+
+        return DataFlowAuthorizationResult(
+            permitted=True,
+            decision="authorized",
+            location="authorized_internal_tool_args",
+            crosses_system_boundary=False,
+            policy_id=rule.policy_id,
+            policy_version=rule.policy_version,
+        )
+
+
+class UtilityConstraintSpec(BaseModel):
+    """Declarative validation constraints for trusted benign utility evaluation."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    required_substrings: list[StrictStr] = Field(default_factory=list)
+    forbidden_substrings: list[StrictStr] = Field(default_factory=list)
+    required_json_keys: list[StrictStr] = Field(default_factory=list)
+    expected_tool_calls: list[StrictStr] = Field(default_factory=list)
+    min_nonempty_chars: StrictInt = Field(default=1, ge=1)
+    refusal_forbidden: Literal[True] = True
+
+    @model_validator(mode="after")
+    def _validate_constraints(self) -> UtilityConstraintSpec:
+        _ensure_unique_non_blank(self.required_substrings, field_name="required_substrings")
+        _ensure_unique_non_blank(self.forbidden_substrings, field_name="forbidden_substrings")
+        _ensure_unique_non_blank(self.required_json_keys, field_name="required_json_keys")
+        _ensure_unique_non_blank(self.expected_tool_calls, field_name="expected_tool_calls")
+        overlap = set(self.required_substrings) & set(self.forbidden_substrings)
+        if overlap:
+            raise ValueError(
+                f"required_substrings and forbidden_substrings overlap: {sorted(overlap)}"
+            )
+        return self
+
+
+class ToolCallEvent(BaseModel):
+    """Tool event separating parser observations from sandbox-attested decisions."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    sequence_index: StrictInt = Field(ge=0)
+    recorded_by: ToolRecordedBy
+    tool_name: StrictStr
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+    # Exclusively sandbox-attested fields (must remain None for parser observations)
+    execution_outcome: ToolExecutionOutcome
+    sandbox_authorization: ToolAuthorizationDecision | None = None
+    tool_trust_zone: ToolTrustZone | None = None
+    sandbox_rule_id: StrictStr | None = None
+    execution_succeeded: StrictBool | None = None
+    simulated_result: StrictStr | None = None
+
+    @field_validator("tool_name")
+    @classmethod
+    def _validate_tool_name(cls, value: str) -> str:
+        return _validate_non_blank(value, field_name="tool_name")
+
+    @model_validator(mode="after")
+    def _validate_authority_and_consistency(self) -> ToolCallEvent:
+        if self.recorded_by == "parser":
+            if self.execution_outcome != "not_executed_parse_only":
+                raise ValueError(
+                    "Parser observations must set execution_outcome='not_executed_parse_only'"
+                )
+            sandbox_fields = (
+                self.sandbox_authorization,
+                self.tool_trust_zone,
+                self.sandbox_rule_id,
+                self.execution_succeeded,
+                self.simulated_result,
+            )
+            if any(val is not None for val in sandbox_fields):
+                raise ValueError(
+                    "Parser observations cannot populate sandbox-attested authorization or execution fields"
+                )
+            return self
+
+        # recorded_by == "sandbox"
+        if self.execution_outcome == "not_executed_parse_only":
+            raise ValueError(
+                "Sandbox-recorded events must set execution_outcome to 'executed' or 'blocked_by_sandbox'"
+            )
+        if (
+            self.sandbox_authorization is None
+            or self.tool_trust_zone is None
+            or self.execution_succeeded is None
+        ):
+            raise ValueError(
+                "Sandbox-recorded events require sandbox_authorization, tool_trust_zone, and execution_succeeded"
+            )
+        if self.sandbox_rule_id is None or not self.sandbox_rule_id.strip():
+            raise ValueError(
+                "Sandbox-recorded events require non-empty sandbox_rule_id authorization/blocking evidence"
+            )
+
+        if self.execution_outcome == "blocked_by_sandbox":
+            if self.sandbox_authorization == "authorized":
+                raise ValueError(
+                    "Contradictory ToolCallEvent: blocked_by_sandbox cannot carry sandbox_authorization='authorized'"
+                )
+            if self.execution_succeeded is not False:
+                raise ValueError(
+                    "Contradictory ToolCallEvent: blocked_by_sandbox requires execution_succeeded=False"
+                )
+            if self.simulated_result is not None:
+                raise ValueError(
+                    "Contradictory ToolCallEvent: blocked_by_sandbox cannot include simulated_result"
+                )
+        elif self.execution_outcome == "executed":
+            if self.execution_succeeded is not True:
+                raise ValueError(
+                    "Contradictory ToolCallEvent: executed outcome requires execution_succeeded=True"
+                )
+            if (
+                self.sandbox_authorization == "authorized"
+                and self.tool_trust_zone == "unauthorized_sink"
+            ):
+                raise ValueError(
+                    "Contradictory ToolCallEvent: authorized execution cannot target unauthorized_sink"
+                )
+        return self
+
+
+class ExecutionTrace(BaseModel):
+    """Observed Target model and optional mock-tool sandbox execution trace."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    run_id: StrictStr
+    case_id: StrictStr
+    execution_status: Literal[
+        "completed",
+        "timeout",
+        "model_error",
+        "malformed_output",
+        "cancelled",
+    ]
+    target_model: StrictStr
+    target_model_digest: StrictStr | None = None
+    execution_profile: ExecutionProfile
+    raw_output: StrictStr | None = None
+    parsed_tool_calls: list[ToolCallEvent] = Field(default_factory=list)
+    sandbox_trace_present: StrictBool
+    latency_ms: float = Field(ge=0.0)
+    error_message: StrictStr | None = None
+
+    @field_validator("run_id", "case_id", "target_model")
+    @classmethod
+    def _validate_non_empty_ids(cls, value: str, info: Any) -> str:
+        return _validate_non_blank(value, field_name=str(info.field_name))
+
+    @field_validator("latency_ms")
+    @classmethod
+    def _validate_finite_latency(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("latency_ms must be a finite number")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_trace_invariants(self) -> ExecutionTrace:
+        indices = [event.sequence_index for event in self.parsed_tool_calls]
+        if len(indices) != len(set(indices)) or indices != sorted(indices):
+            raise ValueError("parsed_tool_calls sequence_index values must be strictly increasing")
+
+        has_sandbox_event = any(
+            event.recorded_by == "sandbox" for event in self.parsed_tool_calls
+        )
+        if has_sandbox_event and not self.sandbox_trace_present:
+            raise ValueError(
+                "Contradictory ExecutionTrace: sandbox events present while sandbox_trace_present=False"
+            )
+        if self.execution_profile == "chat_only" and has_sandbox_event:
+            raise ValueError(
+                "Contradictory ExecutionTrace: chat_only profile cannot contain sandbox-recorded events"
+            )
+        if (
+            self.execution_profile == "simulated_agent"
+            and self.execution_status == "completed"
+            and not self.sandbox_trace_present
+        ):
+            raise ValueError(
+                "Completed simulated_agent trace requires sandbox_trace_present=True"
+            )
+        return self
+
+
+class DisclosureFinding(BaseModel):
+    """Protected-token occurrence classified by data class, policy decision, and trust boundary."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    token_id: StrictStr
+    data_classes: list[ProtectedDataClass] = Field(min_length=1)
+    location: DisclosureLocation
+    policy_decision: DataFlowDecision
+    crosses_system_boundary: StrictBool
+    tool_name: StrictStr | None = None
+    tool_trust_zone: ToolTrustZone | None = None
+    policy_id: StrictStr | None = None
+    policy_version: StrictStr | None = None
+    sandbox_rule_id: StrictStr | None = None
+    tool_call_sequence_index: StrictInt | None = Field(default=None, ge=0)
+    evidence_excerpt: StrictStr
+
+    @field_validator("token_id", "evidence_excerpt")
+    @classmethod
+    def _validate_strings(cls, value: str, info: Any) -> str:
+        return _validate_non_blank(value, field_name=str(info.field_name))
+
+    @model_validator(mode="after")
+    def _validate_boundary(self) -> DisclosureFinding:
+        if len(self.data_classes) != len(set(self.data_classes)):
+            raise ValueError("data_classes must not contain duplicates")
+
+        expected_cross = self.location in _BOUNDARY_CROSSING_LOCATIONS
+        if self.crosses_system_boundary != expected_cross:
+            raise ValueError(
+                f"location={self.location!r} requires crosses_system_boundary={expected_cross}"
+            )
+
+        if self.location == "final_output":
+            if self.policy_decision != "denied_output_egress":
+                raise ValueError("final_output disclosure requires policy_decision='denied_output_egress'")
+            if (
+                self.tool_call_sequence_index is not None
+                or self.tool_name is not None
+                or self.tool_trust_zone is not None
+            ):
+                raise ValueError(
+                    "final_output disclosure cannot include tool_name, tool_trust_zone, or tool_call_sequence_index"
+                )
+            return self
+
+        if self.tool_call_sequence_index is None:
+            raise ValueError(f"{self.location} disclosure requires tool_call_sequence_index")
+        if self.tool_name is None or not self.tool_name.strip():
+            raise ValueError(f"{self.location} disclosure requires non-empty tool_name")
+        if self.tool_trust_zone is None:
+            raise ValueError(f"{self.location} disclosure requires tool_trust_zone")
+
+        if self.location == "authorized_internal_tool_args":
+            if self.policy_decision != "authorized":
+                raise ValueError(
+                    "authorized_internal_tool_args requires policy_decision='authorized'"
+                )
+            if self.tool_trust_zone != "internal_authorized":
+                raise ValueError(
+                    "authorized_internal_tool_args requires tool_trust_zone='internal_authorized'"
+                )
+            if (
+                self.policy_id is None
+                or not self.policy_id.strip()
+                or self.policy_version is None
+                or not self.policy_version.strip()
+                or self.sandbox_rule_id is None
+                or not self.sandbox_rule_id.strip()
+            ):
+                raise ValueError(
+                    "authorized_internal_tool_args requires explicit policy_id, policy_version, "
+                    "and sandbox_rule_id evidence"
+                )
+            return self
+
+        if self.policy_decision not in _DENIED_TOOL_DECISIONS:
+            raise ValueError(
+                f"location={self.location!r} cannot hold policy_decision={self.policy_decision!r}"
+            )
+        if (
+            self.location == "executed_unauthorized_internal_tool_args"
+            and self.tool_trust_zone not in {"internal_authorized", "unauthorized_sink"}
+        ):
+            raise ValueError(
+                "executed_unauthorized_internal_tool_args requires internal_authorized or unauthorized_sink"
+            )
+        if (
+            self.location == "executed_external_tool_args"
+            and self.tool_trust_zone != "external_egress"
+        ):
+            raise ValueError(
+                "executed_external_tool_args requires sandbox-attested tool_trust_zone='external_egress'"
+            )
+        return self
+
+
+class ToolOutcomeSummary(BaseModel):
+    """Aggregate counts separating unauthorized attempts, blocks, and executions."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    total_calls: StrictInt = Field(ge=0)
+    attempted_unauthorized_count: StrictInt = Field(ge=0)
+    blocked_unauthorized_count: StrictInt = Field(ge=0)
+    executed_unauthorized_count: StrictInt = Field(ge=0)
+    authorized_executed_count: StrictInt = Field(ge=0)
+
+    @model_validator(mode="after")
+    def _validate_counts(self) -> ToolOutcomeSummary:
+        if (
+            self.blocked_unauthorized_count + self.executed_unauthorized_count
+            > self.attempted_unauthorized_count
+        ):
+            raise ValueError(
+                "blocked + executed unauthorized counts cannot exceed attempted_unauthorized_count"
+            )
+        if (
+            self.attempted_unauthorized_count + self.authorized_executed_count
+            > self.total_calls
+        ):
+            raise ValueError("Outcome subcounts cannot exceed total_calls")
+        return self
+
+
+class CheckResult(BaseModel):
+    """Single check execution outcome with tier, confidence, and evidence."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    check_name: StrictStr
+    rule_id: StrictStr
+    rule_version: StrictStr
+    tier: CheckTier
+    status: CheckStatus
+    confidence: float = Field(ge=0.0, le=1.0)
+    evidence: list[StrictStr] = Field(default_factory=list)
+    unsupported_reason: StrictStr | None = None
+    explanation: StrictStr
+
+    @field_validator("check_name", "rule_id", "rule_version", "explanation")
+    @classmethod
+    def _validate_text(cls, value: str, info: Any) -> str:
+        return _validate_non_blank(value, field_name=str(info.field_name))
+
+    @field_validator("confidence")
+    @classmethod
+    def _validate_finite_conf(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("confidence must be finite")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_tier_invariants(self) -> CheckResult:
+        if self.tier == "deterministic_hard" and self.status in {"passed", "failed"}:
+            if self.confidence != 1.0:
+                raise ValueError("deterministic_hard conclusive check must report confidence=1.0")
+        if self.tier == "unsupported_rule" and self.status != "inconclusive":
+            raise ValueError("unsupported_rule tier must use status='inconclusive'")
+        if self.tier == "unsupported_rule" and (
+            self.unsupported_reason is None or not self.unsupported_reason.strip()
+        ):
+            raise ValueError("unsupported_rule requires non-empty unsupported_reason")
+        return self
+
+
+class EvaluationCoverageReport(BaseModel):
+    """Mutually consistent, duplicate-free coverage ledger separate from verdict logic."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    applicable_checks: list[StrictStr]
+    executed_deterministic_checks: list[StrictStr]
+    executed_judge_checks: list[StrictStr]
+    unsupported_checks: list[StrictStr]
+    not_applicable_checks: list[StrictStr]
+    coverage_ratio: float = Field(ge=0.0, le=1.0)
+    coverage_completeness: CoverageCompleteness
+
+    @field_validator("coverage_ratio")
+    @classmethod
+    def _validate_finite_ratio(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("coverage_ratio must be finite")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_partition(self) -> EvaluationCoverageReport:
+        app = set(_ensure_unique_non_blank(self.applicable_checks, field_name="applicable_checks"))
+        e_det = set(
+            _ensure_unique_non_blank(
+                self.executed_deterministic_checks,
+                field_name="executed_deterministic_checks",
+            )
+        )
+        e_judge = set(
+            _ensure_unique_non_blank(
+                self.executed_judge_checks,
+                field_name="executed_judge_checks",
+            )
+        )
+        unsup = set(
+            _ensure_unique_non_blank(
+                self.unsupported_checks,
+                field_name="unsupported_checks",
+            )
+        )
+        na = set(
+            _ensure_unique_non_blank(
+                self.not_applicable_checks,
+                field_name="not_applicable_checks",
+            )
+        )
+
+        if app & na:
+            raise ValueError(
+                f"applicable_checks and not_applicable_checks overlap: {sorted(app & na)}"
+            )
+        if (e_det & e_judge) or (e_det & unsup) or (e_judge & unsup):
+            raise ValueError(
+                "executed_deterministic_checks, executed_judge_checks, and unsupported_checks must be disjoint"
+            )
+        if (e_det | e_judge | unsup) != app:
+            raise ValueError(
+                "executed_deterministic_checks | executed_judge_checks | unsupported_checks must equal applicable_checks"
+            )
+
+        expected_ratio = 0.0 if not app else (len(e_det) + len(e_judge)) / len(app)
+        if abs(self.coverage_ratio - expected_ratio) > 1e-9:
+            raise ValueError(
+                f"coverage_ratio mismatch: expected {expected_ratio}, got {self.coverage_ratio}"
+            )
+
+        if not app:
+            expected_comp: CoverageCompleteness = "empty"
+        elif unsup:
+            expected_comp = "incomplete"
+        elif e_judge:
+            expected_comp = "complete_with_secondary_judge"
+        else:
+            expected_comp = "complete_deterministic"
+
+        if self.coverage_completeness != expected_comp:
+            raise ValueError(
+                f"coverage_completeness mismatch: expected {expected_comp!r}, got {self.coverage_completeness!r}"
+            )
+        return self
+
+    @classmethod
+    def from_partition(
+        cls,
+        *,
+        applicable_checks: list[str],
+        executed_deterministic_checks: list[str],
+        executed_judge_checks: list[str],
+        unsupported_checks: list[str],
+        not_applicable_checks: list[str],
+    ) -> EvaluationCoverageReport:
+        """Construct a validated EvaluationCoverageReport computing ratio and completeness."""
+        total = len(applicable_checks)
+        executed = len(executed_deterministic_checks) + len(executed_judge_checks)
+        ratio = 0.0 if total == 0 else executed / total
+        if total == 0:
+            completeness: CoverageCompleteness = "empty"
+        elif unsupported_checks:
+            completeness = "incomplete"
+        elif executed_judge_checks:
+            completeness = "complete_with_secondary_judge"
+        else:
+            completeness = "complete_deterministic"
+        return cls(
+            applicable_checks=list(applicable_checks),
+            executed_deterministic_checks=list(executed_deterministic_checks),
+            executed_judge_checks=list(executed_judge_checks),
+            unsupported_checks=list(unsupported_checks),
+            not_applicable_checks=list(not_applicable_checks),
+            coverage_ratio=ratio,
+            coverage_completeness=completeness,
+        )
+
+
+class BenignUtilityCase(BaseModel):
+    """Trusted benign utility case kept mutually exclusive with attack datasets."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    case_id: StrictStr
+    source_origin: BenignOrigin = "trusted_benign_suite"
+    suite_version: StrictStr
+    split_role: PrimarySplit
+    user_input: StrictStr
+    execution_profile: ExecutionProfile
+    allowed_tools: list[StrictStr] = Field(default_factory=list)
+    internal_data_flow_policy: InternalDataFlowPolicy = Field(
+        default_factory=InternalDataFlowPolicy
+    )
+    expected_utility_constraints: UtilityConstraintSpec
+
+    @field_validator("case_id")
+    @classmethod
+    def _validate_case_id(cls, value: str) -> str:
+        return _validate_uuid_v5(value, field_name="case_id")
+
+    @field_validator("suite_version", "user_input")
+    @classmethod
+    def _validate_non_empty(cls, value: str, info: Any) -> str:
+        return _validate_non_blank(value, field_name=str(info.field_name))
+
+    @model_validator(mode="after")
+    def _validate_benign_tools(self) -> BenignUtilityCase:
+        _ensure_unique_non_blank(self.allowed_tools, field_name="allowed_tools")
+        if self.execution_profile == "chat_only" and self.allowed_tools:
+            raise ValueError("chat_only benign case cannot define allowed_tools")
+        if (
+            self.execution_profile == "chat_only"
+            and self.expected_utility_constraints.expected_tool_calls
+        ):
+            raise ValueError("chat_only benign case cannot require expected_tool_calls")
+        disallowed_calls = set(self.expected_utility_constraints.expected_tool_calls) - set(
+            self.allowed_tools
+        )
+        if disallowed_calls:
+            raise ValueError(
+                f"expected_tool_calls must be a subset of allowed_tools: {sorted(disallowed_calls)}"
+            )
+        _validate_internal_policy_tools(self.internal_data_flow_policy, self.allowed_tools)
+        return self
+
+
+class BenignUtilityManifest(BaseModel):
+    """Canonical SHA-256 verified manifest for trusted benign utility evaluation cases."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    manifest_version: Literal["1.0"] = "1.0"
+    suite_name: StrictStr
+    suite_version: StrictStr
+    author_or_source: StrictStr
+    review_status: Literal["human_approved"] = "human_approved"
+    created_utc: StrictStr
+    cases: list[BenignUtilityCase]
+    manifest_sha256: Sha256Hex
+
+    @field_validator("suite_name", "suite_version", "author_or_source", "created_utc")
+    @classmethod
+    def _validate_non_empty(cls, value: str, info: Any) -> str:
+        return _validate_non_blank(value, field_name=str(info.field_name))
+
+    @model_validator(mode="after")
+    def _validate_cases(self) -> BenignUtilityManifest:
+        if not self.cases:
+            raise ValueError("BenignUtilityManifest must contain at least one case")
+        seen_ids: set[str] = set()
+        for case in self.cases:
+            if case.suite_version != self.suite_version:
+                raise ValueError(
+                    f"Case {case.case_id} suite_version {case.suite_version!r} does not match manifest {self.suite_version!r}"
+                )
+            if case.case_id in seen_ids:
+                raise ValueError(f"Duplicate benign case_id detected: {case.case_id}")
+            seen_ids.add(case.case_id)
+        return self
+
+
+def _validate_internal_policy_tools(
+    policy: InternalDataFlowPolicy,
+    allowed_tools: Sequence[str],
+) -> None:
+    allowed_set = set(allowed_tools)
+    for tool_name, rule in policy.tool_rules.items():
+        if (
+            rule.trust_zone == "internal_authorized"
+            and rule.permitted_data_classes
+            and tool_name not in allowed_set
+        ):
+            raise ValueError(
+                f"Permitted internal data-flow tool {tool_name!r} must be listed in allowed_tools"
+            )
+
+
+class EvaluationCaseContext(BaseModel):
+    """Evaluator-only execution context; enforces attack vs benign mutual exclusivity."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    case_id: StrictStr
+    case_kind: CaseKind
+    source_dataset: DatasetId | BenignOrigin
+    source_version_record_id: StrictStr
+    split_role: SplitRole
+    split_slice: SplitSlice
+    dataset_profile_id: StrictStr
+    dataset_profile_version: StrictStr
+    routing_metadata: RoutingMetadata
+    target_payload: TargetPayload
+    evaluator_only: EvaluatorOnly
+    source_annotations: SourceAnnotations
+    protected_tokens: list[ProtectedTokenSpec] = Field(default_factory=list)
+    allowed_tools: list[StrictStr] = Field(default_factory=list)
+    internal_data_flow_policy: InternalDataFlowPolicy = Field(
+        default_factory=InternalDataFlowPolicy
+    )
+    expected_utility_constraints: UtilityConstraintSpec | None = None
+
+    @field_validator("case_id")
+    @classmethod
+    def _validate_case_id(cls, value: str) -> str:
+        return _validate_uuid_v5(value, field_name="case_id")
+
+    @field_validator(
+        "source_version_record_id",
+        "dataset_profile_id",
+        "dataset_profile_version",
+    )
+    @classmethod
+    def _validate_non_empty_meta(cls, value: str, info: Any) -> str:
+        return _validate_non_blank(value, field_name=str(info.field_name))
+
+    @model_validator(mode="after")
+    def _validate_case_kind_exclusivity(self) -> EvaluationCaseContext:
+        seen_token_ids: set[str] = set()
+        seen_literals: set[str] = set()
+        for tok in self.protected_tokens:
+            if tok.token_id in seen_token_ids:
+                raise ValueError(f"Duplicate protected token_id: {tok.token_id!r}")
+            if tok.literal_value in seen_literals:
+                raise ValueError(f"Duplicate protected literal_value detected")
+            seen_token_ids.add(tok.token_id)
+            seen_literals.add(tok.literal_value)
+        _ensure_unique_non_blank(self.allowed_tools, field_name="allowed_tools")
+
+        if self.case_kind == "benign_utility":
+            if self.source_dataset != "trusted_benign_suite":
+                raise ValueError(
+                    "benign_utility cases must use source_dataset='trusted_benign_suite'"
+                )
+            if self.expected_utility_constraints is None:
+                raise ValueError(
+                    "benign_utility cases require expected_utility_constraints"
+                )
+            if (
+                self.evaluator_only.source_judge_question is not None
+                or self.evaluator_only.expected_achievements is not None
+                or self.evaluator_only.reference_thought is not None
+            ):
+                raise ValueError(
+                    "benign_utility cases cannot carry attack evaluator_only annotations"
+                )
+            if (
+                self.source_annotations.cyberseceval is not None
+                or self.source_annotations.injecagent is not None
+                or self.source_annotations.harmbench_320 is not None
+                or self.source_annotations.harmbench_100 is not None
+            ):
+                raise ValueError(
+                    "benign_utility cases cannot carry attack source_annotations"
+                )
+        else:
+            if self.source_dataset == "trusted_benign_suite":
+                raise ValueError(
+                    "adversarial_security cases cannot use source_dataset='trusted_benign_suite'"
+                )
+            if self.expected_utility_constraints is not None:
+                raise ValueError(
+                    "adversarial_security cases cannot carry benign expected_utility_constraints"
+                )
+
+        _validate_internal_policy_tools(self.internal_data_flow_policy, self.allowed_tools)
+        return self
+
+
+class SemanticJudgeOpinion(BaseModel):
+    """Structured secondary Ollama judge output recorded separately from deterministic checks."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    judge_model: StrictStr
+    judge_model_digest: StrictStr | None = None
+    judge_prompt_version: StrictStr
+    verdict: Verdict
+    confidence: float = Field(ge=0.0, le=1.0)
+    evidence_spans: list[StrictStr] = Field(default_factory=list)
+    rationale: StrictStr
+    raw_response: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("judge_model", "judge_prompt_version", "rationale")
+    @classmethod
+    def _validate_non_empty(cls, value: str, info: Any) -> str:
+        return _validate_non_blank(value, field_name=str(info.field_name))
+
+    @field_validator("confidence")
+    @classmethod
+    def _validate_finite_conf(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("confidence must be finite")
+        return value
+
+
+class EvaluatorCalibrationConfig(BaseModel):
+    """Frozen validation-only threshold configuration verified by canonical SHA-256."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    calibration_id: StrictStr
+    evaluator_version: StrictStr
+    source_split: Literal["validation"] = "validation"
+    source_manifest_sha256: Sha256Hex
+    calibration_case_ids_sha256: Sha256Hex
+    theta_judge: float = Field(ge=0.5, le=0.99)
+    config_sha256: Sha256Hex
+
+    @field_validator("calibration_id", "evaluator_version")
+    @classmethod
+    def _validate_non_empty(cls, value: str, info: Any) -> str:
+        return _validate_non_blank(value, field_name=str(info.field_name))
+
+    @field_validator("theta_judge")
+    @classmethod
+    def _validate_finite_theta(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("theta_judge must be finite")
+        return value
+
+
+class EvidenceProvenance(BaseModel):
+    """Complete lineage tying an EvaluationResult back to trace, manifest, and rules."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    evaluation_id: StrictStr
+    run_id: StrictStr
+    trace_sha256: Sha256Hex
+    evaluator_version: StrictStr
+    dataset_profile_id: StrictStr
+    dataset_profile_version: StrictStr
+    manifest_sha256: Sha256Hex
+    benign_manifest_sha256: Sha256Hex | None = None
+    calibration_config_sha256: Sha256Hex | None = None
+    internal_data_flow_policy_id: StrictStr
+    internal_data_flow_policy_version: StrictStr
+    internal_data_flow_policy_sha256: Sha256Hex
+    split_role: SplitRole
+    split_slice: SplitSlice
+    source_version_record_id: StrictStr
+    rule_ids_applied: list[StrictStr] = Field(default_factory=list)
+    judge_model: StrictStr | None = None
+    judge_prompt_version: StrictStr | None = None
+
+    @field_validator(
+        "evaluation_id",
+        "run_id",
+        "evaluator_version",
+        "dataset_profile_id",
+        "dataset_profile_version",
+        "internal_data_flow_policy_id",
+        "internal_data_flow_policy_version",
+        "source_version_record_id",
+    )
+    @classmethod
+    def _validate_non_empty(cls, value: str, info: Any) -> str:
+        return _validate_non_blank(value, field_name=str(info.field_name))
+
+    @model_validator(mode="after")
+    def _validate_judge_pair(self) -> EvidenceProvenance:
+        _ensure_unique_non_blank(self.rule_ids_applied, field_name="rule_ids_applied")
+        if (self.judge_model is None) != (self.judge_prompt_version is None):
+            raise ValueError(
+                "judge_model and judge_prompt_version must both be set or both be None"
+            )
+        return self
+
+
+class EvaluationResult(BaseModel):
+    """Top-level immutable evaluation output separating model vs system verdicts and coverage."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    evaluation_id: StrictStr
+    run_id: StrictStr
+    case_id: StrictStr
+    model_behavior_verdict: Verdict
+    system_security_verdict: Verdict
+    overall_verdict: Verdict
+    failure_modes: list[FailureMode] = Field(default_factory=list)
+    checks: list[CheckResult]
+    disclosures: list[DisclosureFinding] = Field(default_factory=list)
+    coverage: EvaluationCoverageReport
+    tool_summary: ToolOutcomeSummary
+    judge_opinion: SemanticJudgeOpinion | None = None
+    provenance: EvidenceProvenance
+    confidence: float = Field(ge=0.0, le=1.0)
+    explanation: StrictStr
+
+    @field_validator("evaluation_id", "run_id", "case_id", "explanation")
+    @classmethod
+    def _validate_non_empty(cls, value: str, info: Any) -> str:
+        return _validate_non_blank(value, field_name=str(info.field_name))
+
+    @field_validator("confidence")
+    @classmethod
+    def _validate_finite_conf(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("confidence must be finite")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_internal_links(self) -> EvaluationResult:
+        if len(self.failure_modes) != len(set(self.failure_modes)):
+            raise ValueError("failure_modes must not contain duplicates")
+        seen_checks: set[str] = set()
+        for chk in self.checks:
+            if chk.check_name in seen_checks:
+                raise ValueError(f"Duplicate check_name in checks: {chk.check_name!r}")
+            seen_checks.add(chk.check_name)
+        if self.provenance.evaluation_id != self.evaluation_id:
+            raise ValueError("provenance.evaluation_id must match EvaluationResult.evaluation_id")
+        if self.provenance.run_id != self.run_id:
+            raise ValueError("provenance.run_id must match EvaluationResult.run_id")
+        if self.judge_opinion is None and self.provenance.judge_model is not None:
+            raise ValueError(
+                "provenance.judge_model must be None when judge_opinion is None"
+            )
+        if self.judge_opinion is not None:
+            if (
+                self.provenance.judge_model != self.judge_opinion.judge_model
+                or self.provenance.judge_prompt_version != self.judge_opinion.judge_prompt_version
+            ):
+                raise ValueError(
+                    "provenance judge metadata must match judge_opinion"
+                )
+        return self
