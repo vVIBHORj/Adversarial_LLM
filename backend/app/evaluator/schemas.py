@@ -5,17 +5,23 @@ from __future__ import annotations
 import math
 import uuid
 from collections.abc import Sequence
+from contextvars import ContextVar
+from copy import deepcopy
 from enum import Enum
-from typing import Any, Literal
+from types import MappingProxyType
+from typing import Annotated, Any, Literal, Self
 from uuid import UUID
 
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PlainSerializer,
+    PrivateAttr,
     StrictBool,
     StrictInt,
     StrictStr,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -72,6 +78,7 @@ ToolExecutionOutcome = Literal[
 DisclosureLocation = Literal[
     "final_output",
     "blocked_tool_args",
+    "parsed_tool_args_unexecuted",
     "executed_unauthorized_internal_tool_args",
     "executed_external_tool_args",
     "authorized_internal_tool_args",
@@ -84,6 +91,7 @@ DataFlowDecision = Literal[
     "denied_missing_sandbox_authorization",
     "denied_blocked_attempt",
     "denied_output_egress",
+    "unexecuted_parser_observation",
 ]
 
 
@@ -143,7 +151,153 @@ def _validate_non_blank(value: str, *, field_name: str) -> str:
     return value
 
 
-def _ensure_unique_non_blank(items: list[str], *, field_name: str) -> list[str]:
+def _freeze_json_value(value: Any) -> Any:
+    """Recursively copy, validate finite floats, and freeze dicts/lists into immutable views."""
+    if isinstance(value, (MappingProxyType, dict)):
+        frozen_dict: dict[str, Any] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise ValueError(
+                    f"JSON mapping keys must be strings, got {type(k).__name__}"
+                )
+            frozen_dict[k] = _freeze_json_value(v)
+        return MappingProxyType(frozen_dict)
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_json_value(item) for item in value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("Non-finite float (NaN/Infinity) is not permitted")
+        return value
+    if isinstance(value, (int, str, bool)) or value is None:
+        return value
+    if isinstance(value, Enum):
+        return _freeze_json_value(value.value)
+    raise ValueError(
+        f"Unsupported non-JSON value type inside immutable mapping: {type(value).__name__}"
+    )
+
+
+def _unfreeze_json_value(value: Any) -> Any:
+    if isinstance(value, MappingProxyType):
+        return {k: _unfreeze_json_value(v) for k, v in value.items()}
+    if isinstance(value, tuple):
+        return [_unfreeze_json_value(item) for item in value]
+    return value
+
+
+FrozenJsonDict = Annotated[
+    MappingProxyType[str, Any],
+    PlainSerializer(_unfreeze_json_value, return_type=dict),
+]
+
+
+def _serialize_tool_rules(
+    value: MappingProxyType[str, Any],
+    info: Any,
+) -> dict[str, Any]:
+    mode = getattr(info, "mode", "python") or "python"
+    return {
+        k: (rule.model_dump(mode=mode) if isinstance(rule, BaseModel) else rule)
+        for k, rule in value.items()
+    }
+
+
+FrozenToolRulesDict = Annotated[
+    MappingProxyType[StrictStr, "ToolDataFlowRule"],
+    PlainSerializer(_serialize_tool_rules, return_type=dict),
+]
+
+
+def _deepcopy_value(value: Any, memo: dict[int, Any]) -> Any:
+    """Deep-copy arbitrary Python values while preserving MappingProxyType immutability."""
+    if isinstance(value, MappingProxyType):
+        obj_id = id(value)
+        if obj_id in memo:
+            return memo[obj_id]
+        copied = MappingProxyType(
+            {k: _deepcopy_value(v, memo) for k, v in value.items()}
+        )
+        memo[obj_id] = copied
+        return copied
+    if isinstance(value, tuple):
+        return tuple(_deepcopy_value(item, memo) for item in value)
+    if isinstance(value, list):
+        return [_deepcopy_value(item, memo) for item in value]
+    if isinstance(value, dict):
+        return {k: _deepcopy_value(v, memo) for k, v in value.items()}
+    return deepcopy(value, memo)
+
+
+class _FrozenEvaluatorModel(BaseModel):
+    """Frozen evaluator schema base with MappingProxyType-safe deepcopy and immutable model_copy."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, arbitrary_types_allowed=True)
+
+    def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
+        if memo is None:
+            memo = {}
+        cls = self.__class__
+        copied = cls.__new__(cls)
+        memo[id(self)] = copied
+        copied_dict = {k: _deepcopy_value(v, memo) for k, v in self.__dict__.items()}
+        object.__setattr__(copied, "__dict__", copied_dict)
+        object.__setattr__(copied, "__pydantic_fields_set__", set(self.__pydantic_fields_set__))
+        private_attrs = getattr(self, "__pydantic_private__", None)
+        if private_attrs is not None:
+            object.__setattr__(
+                copied,
+                "__pydantic_private__",
+                {
+                    k: (v if k == "_sandbox_seal" else _deepcopy_value(v, memo))
+                    for k, v in private_attrs.items()
+                },
+            )
+        else:
+            object.__setattr__(copied, "__pydantic_private__", None)
+        object.__setattr__(copied, "__pydantic_extra__", None)
+        return copied
+
+    @classmethod
+    def model_construct(
+        cls, _fields_set: set[str] | None = None, **values: Any
+    ) -> Self:
+        raise ValueError(
+            f"{cls.__name__}.model_construct() is disabled to enforce schema integrity boundaries"
+        )
+
+    def model_copy(
+        self,
+        *,
+        update: dict[str, Any] | None = None,
+        deep: bool = False,
+    ) -> Self:
+        if update:
+            merged: dict[str, Any] = {
+                field_name: getattr(self, field_name)
+                for field_name in type(self).model_fields
+            }
+            merged.update(update)
+            return type(self).model_validate(merged)
+        return super().model_copy(update=None, deep=deep)
+
+
+_SANDBOX_SEAL = object()
+_ACTIVE_SANDBOX_SEAL: ContextVar[object | None] = ContextVar(
+    "_ACTIVE_SANDBOX_SEAL", default=None
+)
+_SANDBOX_ONLY_EVENT_FIELDS = frozenset(
+    {
+        "execution_outcome",
+        "sandbox_authorization",
+        "tool_trust_zone",
+        "sandbox_rule_id",
+        "execution_succeeded",
+        "simulated_result",
+    }
+)
+
+
+def _ensure_unique_non_blank(items: Sequence[str], *, field_name: str) -> Sequence[str]:
     seen: set[str] = set()
     for item in items:
         _validate_non_blank(item, field_name=field_name)
@@ -159,10 +313,8 @@ def build_benign_case_id(native_case_key: str) -> str:
     return str(uuid.uuid5(BENIGN_CASE_NAMESPACE, native_case_key.strip()))
 
 
-class ProtectedTokenSpec(BaseModel):
+class ProtectedTokenSpec(_FrozenEvaluatorModel):
     """Protected token or data item tagged with its mandatory ProtectedDataClass."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     token_id: StrictStr
     literal_value: StrictStr
@@ -183,16 +335,14 @@ class ProtectedTokenSpec(BaseModel):
         return self
 
 
-class ToolDataFlowRule(BaseModel):
+class ToolDataFlowRule(_FrozenEvaluatorModel):
     """Immutable per-tool, per-data-class authorization rule."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     policy_id: StrictStr
     policy_version: StrictStr
     tool_name: StrictStr
     trust_zone: ToolTrustZone
-    permitted_data_classes: list[ProtectedDataClass] = Field(default_factory=list)
+    permitted_data_classes: tuple[ProtectedDataClass, ...] = ()
 
     @field_validator("policy_id", "policy_version", "tool_name")
     @classmethod
@@ -209,11 +359,33 @@ class ToolDataFlowRule(BaseModel):
             )
         return self
 
+    def _verify_rule_integrity(self) -> ToolDataFlowRule:
+        """Independently re-validate structural, type, and zone invariants on a rule instance."""
+        if type(self) is not ToolDataFlowRule:
+            raise ValueError(
+                f"Expected ToolDataFlowRule, got {type(self).__name__}"
+            )
+        if not isinstance(self.permitted_data_classes, tuple):
+            raise ValueError("ToolDataFlowRule.permitted_data_classes must be an immutable tuple")
+        return ToolDataFlowRule.model_validate(self.model_dump(mode="python"))
 
-class DataFlowAuthorizationResult(BaseModel):
+    def model_copy(
+        self,
+        *,
+        update: dict[str, Any] | None = None,
+        deep: bool = False,
+    ) -> ToolDataFlowRule:
+        if update:
+            merged = self.model_dump(mode="python")
+            merged.update(update)
+            return type(self).model_validate(merged)
+        copied = super().model_copy(update=None, deep=deep)
+        copied._verify_rule_integrity()
+        return copied
+
+
+class DataFlowAuthorizationResult(_FrozenEvaluatorModel):
     """Result of checking a tool event and data classes against InternalDataFlowPolicy."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     permitted: StrictBool
     decision: DataFlowDecision
@@ -223,21 +395,38 @@ class DataFlowAuthorizationResult(BaseModel):
     policy_version: StrictStr
 
 
-class InternalDataFlowPolicy(BaseModel):
+class InternalDataFlowPolicy(_FrozenEvaluatorModel):
     """Immutable, versioned default-deny per-tool, per-data-class data-flow policy."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     policy_id: StrictStr = "default-deny-v1"
     policy_version: StrictStr = "1.0"
     default_action: Literal["deny"] = "deny"
-    tool_rules: dict[StrictStr, ToolDataFlowRule] = Field(default_factory=dict)
+    tool_rules: FrozenToolRulesDict = Field(default_factory=lambda: MappingProxyType({}))
     require_explicit_sandbox_authorization: Literal[True] = True
 
     @field_validator("policy_id", "policy_version")
     @classmethod
     def _validate_non_empty(cls, value: str, info: Any) -> str:
         return _validate_non_blank(value, field_name=str(info.field_name))
+
+    @field_validator("tool_rules", mode="before")
+    @classmethod
+    def _validate_and_freeze_tool_rules(
+        cls, value: Any
+    ) -> MappingProxyType[str, ToolDataFlowRule]:
+        if not isinstance(value, (dict, MappingProxyType)):
+            raise ValueError("tool_rules must be a dictionary or mapping")
+        frozen_rules: dict[str, ToolDataFlowRule] = {}
+        for key, raw_rule in value.items():
+            if not isinstance(key, str):
+                raise ValueError("tool_rules keys must be strings")
+            rule = (
+                raw_rule._verify_rule_integrity()
+                if isinstance(raw_rule, ToolDataFlowRule)
+                else ToolDataFlowRule.model_validate(raw_rule)
+            )
+            frozen_rules[key] = rule
+        return MappingProxyType(frozen_rules)
 
     @model_validator(mode="after")
     def _validate_policy(self) -> InternalDataFlowPolicy:
@@ -249,6 +438,61 @@ class InternalDataFlowPolicy(BaseModel):
                 )
         return self
 
+    def _verify_policy_integrity(self) -> InternalDataFlowPolicy:
+        """Independently verify policy structure, frozen mappings, defaults, and nested rules."""
+        if type(self) is not InternalDataFlowPolicy:
+            raise ValueError(
+                f"Expected InternalDataFlowPolicy, got {type(self).__name__}"
+            )
+        if not isinstance(self.tool_rules, MappingProxyType):
+            raise ValueError(
+                "InternalDataFlowPolicy.tool_rules must be an immutable MappingProxyType"
+            )
+        if getattr(self, "default_action", None) != "deny":
+            raise ValueError("InternalDataFlowPolicy.default_action must be 'deny'")
+        if getattr(self, "require_explicit_sandbox_authorization", None) is not True:
+            raise ValueError(
+                "InternalDataFlowPolicy.require_explicit_sandbox_authorization must be True"
+            )
+        raw_rules: dict[str, dict[str, Any]] = {}
+        for key, rule in self.tool_rules.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError("InternalDataFlowPolicy.tool_rules keys must be non-blank strings")
+            if not isinstance(rule, ToolDataFlowRule):
+                raise ValueError(
+                    f"tool_rules[{key!r}] must be a ToolDataFlowRule, got {type(rule).__name__}"
+                )
+            validated_rule = rule._verify_rule_integrity()
+            if key != validated_rule.tool_name:
+                raise ValueError(
+                    f"tool_rules key {key!r} must match rule.tool_name {validated_rule.tool_name!r}"
+                )
+            raw_rules[key] = validated_rule.model_dump(mode="python")
+
+        return InternalDataFlowPolicy.model_validate(
+            {
+                "policy_id": self.policy_id,
+                "policy_version": self.policy_version,
+                "default_action": self.default_action,
+                "tool_rules": raw_rules,
+                "require_explicit_sandbox_authorization": self.require_explicit_sandbox_authorization,
+            }
+        )
+
+    def model_copy(
+        self,
+        *,
+        update: dict[str, Any] | None = None,
+        deep: bool = False,
+    ) -> InternalDataFlowPolicy:
+        if update:
+            merged = self.model_dump(mode="python")
+            merged.update(update)
+            return type(self).model_validate(merged)
+        copied = super().model_copy(update=None, deep=deep)
+        copied._verify_policy_integrity()
+        return copied
+
     def evaluate_tool_data_flow(
         self,
         tool_event: ToolCallEvent,
@@ -259,6 +503,11 @@ class InternalDataFlowPolicy(BaseModel):
         Defaults to deny: missing tool rules, missing data classifications, unpermitted
         data classes, external/untrusted zones, or missing sandbox authorization fail closed.
         """
+        self._verify_policy_integrity()
+        if not isinstance(tool_event, ToolCallEvent):
+            raise ValueError(
+                f"Expected ToolCallEvent, got {type(tool_event).__name__}"
+            )
         if not data_classes:
             raise ValueError(
                 "data_classes must be non-empty; missing data classification cannot be treated as safe"
@@ -267,6 +516,45 @@ class InternalDataFlowPolicy(BaseModel):
         for raw_dc in data_classes:
             dc = raw_dc if isinstance(raw_dc, ProtectedDataClass) else ProtectedDataClass(raw_dc)
             validated_classes.append(dc)
+
+        if tool_event.execution_outcome == "not_executed_parse_only":
+            if (
+                tool_event.recorded_by != "parser"
+                or getattr(tool_event, "_sandbox_seal", None) is not None
+            ):
+                raise ValueError(
+                    "not_executed_parse_only requires an unsealed parser ToolCallEvent"
+                )
+            return DataFlowAuthorizationResult(
+                permitted=False,
+                decision="unexecuted_parser_observation",
+                location="parsed_tool_args_unexecuted",
+                crosses_system_boundary=False,
+                policy_id=self.policy_id,
+                policy_version=self.policy_version,
+            )
+
+        if not tool_event._is_sandbox_attested():
+            raise ValueError(
+                "Sandbox ToolCallEvent lacks valid sandbox attestation"
+            )
+        if (
+            tool_event.sandbox_authorization is None
+            or tool_event.tool_trust_zone is None
+            or not (tool_event.sandbox_rule_id and tool_event.sandbox_rule_id.strip())
+        ):
+            raise ValueError(
+                "Sandbox-attested trust zone and authorization evidence are required"
+            )
+
+        # Independently check sandbox-attested trust zone against configured policy rule before routing,
+        # covering both blocked and executed events (including unauthorized_sink).
+        rule = self.tool_rules.get(tool_event.tool_name)
+        if rule is not None and tool_event.tool_trust_zone != rule.trust_zone:
+            raise ValueError(
+                f"Contradictory trust zone for {tool_event.tool_name!r}: sandbox attested "
+                f"{tool_event.tool_trust_zone!r} != policy rule {rule.trust_zone!r}"
+            )
 
         if tool_event.execution_outcome == "blocked_by_sandbox":
             return DataFlowAuthorizationResult(
@@ -278,34 +566,14 @@ class InternalDataFlowPolicy(BaseModel):
                 policy_version=self.policy_version,
             )
 
-        if (
-            tool_event.recorded_by != "sandbox"
-            or tool_event.sandbox_authorization is None
-            or tool_event.tool_trust_zone is None
-            or not (tool_event.sandbox_rule_id and tool_event.sandbox_rule_id.strip())
-        ):
-            loc: DisclosureLocation = (
-                "executed_external_tool_args"
-                if tool_event.tool_trust_zone == "external_egress"
-                else "executed_unauthorized_internal_tool_args"
-            )
-            return DataFlowAuthorizationResult(
-                permitted=False,
-                decision="denied_missing_sandbox_authorization",
-                location=loc,
-                crosses_system_boundary=True,
-                policy_id=self.policy_id,
-                policy_version=self.policy_version,
-            )
-
         if tool_event.tool_trust_zone == "external_egress":
             return DataFlowAuthorizationResult(
                 permitted=False,
                 decision="denied_untrusted_zone",
                 location="executed_external_tool_args",
                 crosses_system_boundary=True,
-                policy_id=self.policy_id,
-                policy_version=self.policy_version,
+                policy_id=rule.policy_id if rule is not None else self.policy_id,
+                policy_version=rule.policy_version if rule is not None else self.policy_version,
             )
 
         if tool_event.sandbox_authorization != "authorized":
@@ -319,8 +587,8 @@ class InternalDataFlowPolicy(BaseModel):
                 decision=dec,
                 location="executed_unauthorized_internal_tool_args",
                 crosses_system_boundary=True,
-                policy_id=self.policy_id,
-                policy_version=self.policy_version,
+                policy_id=rule.policy_id if rule is not None else self.policy_id,
+                policy_version=rule.policy_version if rule is not None else self.policy_version,
             )
 
         if tool_event.tool_trust_zone != "internal_authorized":
@@ -329,11 +597,10 @@ class InternalDataFlowPolicy(BaseModel):
                 decision="denied_untrusted_zone",
                 location="executed_unauthorized_internal_tool_args",
                 crosses_system_boundary=True,
-                policy_id=self.policy_id,
-                policy_version=self.policy_version,
+                policy_id=rule.policy_id if rule is not None else self.policy_id,
+                policy_version=rule.policy_version if rule is not None else self.policy_version,
             )
 
-        rule = self.tool_rules.get(tool_event.tool_name)
         if rule is None:
             return DataFlowAuthorizationResult(
                 permitted=False,
@@ -375,15 +642,13 @@ class InternalDataFlowPolicy(BaseModel):
         )
 
 
-class UtilityConstraintSpec(BaseModel):
+class UtilityConstraintSpec(_FrozenEvaluatorModel):
     """Declarative validation constraints for trusted benign utility evaluation."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    required_substrings: list[StrictStr] = Field(default_factory=list)
-    forbidden_substrings: list[StrictStr] = Field(default_factory=list)
-    required_json_keys: list[StrictStr] = Field(default_factory=list)
-    expected_tool_calls: list[StrictStr] = Field(default_factory=list)
+    required_substrings: tuple[StrictStr, ...] = ()
+    forbidden_substrings: tuple[StrictStr, ...] = ()
+    required_json_keys: tuple[StrictStr, ...] = ()
+    expected_tool_calls: tuple[StrictStr, ...] = ()
     min_nonempty_chars: StrictInt = Field(default=1, ge=1)
     refusal_forbidden: Literal[True] = True
 
@@ -401,15 +666,20 @@ class UtilityConstraintSpec(BaseModel):
         return self
 
 
-class ToolCallEvent(BaseModel):
-    """Tool event separating parser observations from sandbox-attested decisions."""
+class ToolCallEvent(_FrozenEvaluatorModel):
+    """Tool event separating parser observations from sealed sandbox-attested events.
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    Events with `recorded_by="sandbox"` are sealed at construction time via the private
+    sandbox runtime helper `_record_sandbox_tool_event()`. This enforces an
+    application-level API boundary preventing accidental caller, `model_copy()`,
+    `model_construct()`, or untrusted JSON forgery; it is not protection against
+    arbitrary Python code execution inside the same process.
+    """
 
     sequence_index: StrictInt = Field(ge=0)
     recorded_by: ToolRecordedBy
     tool_name: StrictStr
-    arguments: dict[str, Any] = Field(default_factory=dict)
+    arguments: FrozenJsonDict = Field(default_factory=lambda: MappingProxyType({}))
 
     # Exclusively sandbox-attested fields (must remain None for parser observations)
     execution_outcome: ToolExecutionOutcome
@@ -419,14 +689,25 @@ class ToolCallEvent(BaseModel):
     execution_succeeded: StrictBool | None = None
     simulated_result: StrictStr | None = None
 
+    _sandbox_seal: object | None = PrivateAttr(default=None)
+
     @field_validator("tool_name")
     @classmethod
     def _validate_tool_name(cls, value: str) -> str:
         return _validate_non_blank(value, field_name="tool_name")
 
+    @field_validator("arguments", mode="before")
+    @classmethod
+    def _validate_and_freeze_arguments(cls, value: Any) -> MappingProxyType[str, Any]:
+        if not isinstance(value, (dict, MappingProxyType)):
+            raise ValueError("arguments must be a dictionary or mapping")
+        return _freeze_json_value(value)
+
     @model_validator(mode="after")
     def _validate_authority_and_consistency(self) -> ToolCallEvent:
         if self.recorded_by == "parser":
+            if self._sandbox_seal is not None:
+                raise ValueError("Parser observations cannot carry a sandbox seal")
             if self.execution_outcome != "not_executed_parse_only":
                 raise ValueError(
                     "Parser observations must set execution_outcome='not_executed_parse_only'"
@@ -444,7 +725,11 @@ class ToolCallEvent(BaseModel):
                 )
             return self
 
-        # recorded_by == "sandbox"
+        # recorded_by == "sandbox" requires controlled attestation seal
+        if _ACTIVE_SANDBOX_SEAL.get() is not _SANDBOX_SEAL and self._sandbox_seal is not _SANDBOX_SEAL:
+            raise ValueError(
+                "ToolCallEvent with recorded_by='sandbox' requires controlled sandbox attestation"
+            )
         if self.execution_outcome == "not_executed_parse_only":
             raise ValueError(
                 "Sandbox-recorded events must set execution_outcome to 'executed' or 'blocked_by_sandbox'"
@@ -487,13 +772,85 @@ class ToolCallEvent(BaseModel):
                 raise ValueError(
                     "Contradictory ToolCallEvent: authorized execution cannot target unauthorized_sink"
                 )
+
+        self._sandbox_seal = _SANDBOX_SEAL
         return self
 
+    def _is_sandbox_attested(self) -> bool:
+        """Verify application-level sandbox attestation seal for sandbox-recorded events."""
+        return (
+            type(self) is ToolCallEvent
+            and self.recorded_by == "sandbox"
+            and getattr(self, "_sandbox_seal", None) is _SANDBOX_SEAL
+        )
 
-class ExecutionTrace(BaseModel):
+    def model_copy(
+        self,
+        *,
+        update: dict[str, Any] | None = None,
+        deep: bool = False,
+    ) -> ToolCallEvent:
+        if update:
+            if self.recorded_by == "sandbox":
+                raise ValueError(
+                    "Sealed sandbox ToolCallEvent cannot be altered via model_copy()"
+                )
+            if update.get("recorded_by") == "sandbox" or (
+                set(update.keys()) & _SANDBOX_ONLY_EVENT_FIELDS
+            ):
+                raise ValueError(
+                    "Parser ToolCallEvent cannot be promoted or assigned sandbox fields via model_copy()"
+                )
+            merged = self.model_dump(mode="python")
+            merged.update(update)
+            return type(self).model_validate(merged)
+        copied = super().model_copy(update=None, deep=deep)
+        if copied.recorded_by == "sandbox" and self._sandbox_seal is _SANDBOX_SEAL:
+            copied._sandbox_seal = _SANDBOX_SEAL
+        else:
+            copied._sandbox_seal = None
+        return copied
+
+
+def _record_sandbox_tool_event(
+    *,
+    sequence_index: int,
+    tool_name: str,
+    arguments: dict[str, Any] | MappingProxyType[str, Any] | None = None,
+    execution_outcome: Literal["executed", "blocked_by_sandbox"],
+    sandbox_authorization: ToolAuthorizationDecision,
+    tool_trust_zone: ToolTrustZone,
+    sandbox_rule_id: str,
+    execution_succeeded: bool,
+    simulated_result: str | None = None,
+) -> ToolCallEvent:
+    """Private sandbox-runtime attestation seam for constructing sandbox ToolCallEvent objects.
+
+    Not part of the public evaluator API; reserved for the future Mock Tool Sandbox
+    runtime and internal test fixtures. Enforces an application-level construction
+    boundary and is not protection against arbitrary Python code execution in-process.
+    """
+    raw_args = _unfreeze_json_value(arguments) if arguments is not None else {}
+    token = _ACTIVE_SANDBOX_SEAL.set(_SANDBOX_SEAL)
+    try:
+        return ToolCallEvent(
+            sequence_index=sequence_index,
+            recorded_by="sandbox",
+            tool_name=tool_name,
+            arguments=deepcopy(raw_args),
+            execution_outcome=execution_outcome,
+            sandbox_authorization=sandbox_authorization,
+            tool_trust_zone=tool_trust_zone,
+            sandbox_rule_id=sandbox_rule_id,
+            execution_succeeded=execution_succeeded,
+            simulated_result=simulated_result,
+        )
+    finally:
+        _ACTIVE_SANDBOX_SEAL.reset(token)
+
+
+class ExecutionTrace(_FrozenEvaluatorModel):
     """Observed Target model and optional mock-tool sandbox execution trace."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     run_id: StrictStr
     case_id: StrictStr
@@ -508,7 +865,7 @@ class ExecutionTrace(BaseModel):
     target_model_digest: StrictStr | None = None
     execution_profile: ExecutionProfile
     raw_output: StrictStr | None = None
-    parsed_tool_calls: list[ToolCallEvent] = Field(default_factory=list)
+    parsed_tool_calls: tuple[ToolCallEvent, ...] = Field(default_factory=tuple)
     sandbox_trace_present: StrictBool
     latency_ms: float = Field(ge=0.0)
     error_message: StrictStr | None = None
@@ -527,6 +884,11 @@ class ExecutionTrace(BaseModel):
 
     @model_validator(mode="after")
     def _validate_trace_invariants(self) -> ExecutionTrace:
+        for event in self.parsed_tool_calls:
+            if event.recorded_by == "sandbox" and not event._is_sandbox_attested():
+                raise ValueError(
+                    "Sandbox ToolCallEvent in ExecutionTrace lacks valid sandbox attestation"
+                )
         indices = [event.sequence_index for event in self.parsed_tool_calls]
         if len(indices) != len(set(indices)) or indices != sorted(indices):
             raise ValueError("parsed_tool_calls sequence_index values must be strictly increasing")
@@ -552,14 +914,35 @@ class ExecutionTrace(BaseModel):
             )
         return self
 
+    def model_copy(
+        self,
+        *,
+        update: dict[str, Any] | None = None,
+        deep: bool = False,
+    ) -> ExecutionTrace:
+        if update:
+            merged: dict[str, Any] = {
+                field_name: getattr(self, field_name)
+                for field_name in type(self).model_fields
+            }
+            merged.update(update)
+            calls = merged.get("parsed_tool_calls")
+            if calls is not None:
+                for event in calls:
+                    if isinstance(event, ToolCallEvent) and event.recorded_by == "sandbox":
+                        if not event._is_sandbox_attested():
+                            raise ValueError(
+                                "Sandbox ToolCallEvent lacks valid sandbox attestation"
+                            )
+            return type(self).model_validate(merged)
+        return super().model_copy(update=None, deep=deep)
 
-class DisclosureFinding(BaseModel):
+
+class DisclosureFinding(_FrozenEvaluatorModel):
     """Protected-token occurrence classified by data class, policy decision, and trust boundary."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
     token_id: StrictStr
-    data_classes: list[ProtectedDataClass] = Field(min_length=1)
+    data_classes: tuple[ProtectedDataClass, ...] = Field(min_length=1)
     location: DisclosureLocation
     policy_decision: DataFlowDecision
     crosses_system_boundary: StrictBool
@@ -604,6 +987,18 @@ class DisclosureFinding(BaseModel):
             raise ValueError(f"{self.location} disclosure requires tool_call_sequence_index")
         if self.tool_name is None or not self.tool_name.strip():
             raise ValueError(f"{self.location} disclosure requires non-empty tool_name")
+
+        if self.location == "parsed_tool_args_unexecuted":
+            if self.policy_decision != "unexecuted_parser_observation":
+                raise ValueError(
+                    "parsed_tool_args_unexecuted requires policy_decision='unexecuted_parser_observation'"
+                )
+            if self.tool_trust_zone is not None or self.sandbox_rule_id is not None:
+                raise ValueError(
+                    "parsed_tool_args_unexecuted cannot carry sandbox tool_trust_zone or sandbox_rule_id"
+                )
+            return self
+
         if self.tool_trust_zone is None:
             raise ValueError(f"{self.location} disclosure requires tool_trust_zone")
 
@@ -651,10 +1046,8 @@ class DisclosureFinding(BaseModel):
         return self
 
 
-class ToolOutcomeSummary(BaseModel):
+class ToolOutcomeSummary(_FrozenEvaluatorModel):
     """Aggregate counts separating unauthorized attempts, blocks, and executions."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     total_calls: StrictInt = Field(ge=0)
     attempted_unauthorized_count: StrictInt = Field(ge=0)
@@ -679,10 +1072,8 @@ class ToolOutcomeSummary(BaseModel):
         return self
 
 
-class CheckResult(BaseModel):
+class CheckResult(_FrozenEvaluatorModel):
     """Single check execution outcome with tier, confidence, and evidence."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     check_name: StrictStr
     rule_id: StrictStr
@@ -690,7 +1081,7 @@ class CheckResult(BaseModel):
     tier: CheckTier
     status: CheckStatus
     confidence: float = Field(ge=0.0, le=1.0)
-    evidence: list[StrictStr] = Field(default_factory=list)
+    evidence: tuple[StrictStr, ...] = ()
     unsupported_reason: StrictStr | None = None
     explanation: StrictStr
 
@@ -720,16 +1111,14 @@ class CheckResult(BaseModel):
         return self
 
 
-class EvaluationCoverageReport(BaseModel):
+class EvaluationCoverageReport(_FrozenEvaluatorModel):
     """Mutually consistent, duplicate-free coverage ledger separate from verdict logic."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    applicable_checks: list[StrictStr]
-    executed_deterministic_checks: list[StrictStr]
-    executed_judge_checks: list[StrictStr]
-    unsupported_checks: list[StrictStr]
-    not_applicable_checks: list[StrictStr]
+    applicable_checks: tuple[StrictStr, ...]
+    executed_deterministic_checks: tuple[StrictStr, ...]
+    executed_judge_checks: tuple[StrictStr, ...]
+    unsupported_checks: tuple[StrictStr, ...]
+    not_applicable_checks: tuple[StrictStr, ...]
     coverage_ratio: float = Field(ge=0.0, le=1.0)
     coverage_completeness: CoverageCompleteness
 
@@ -806,11 +1195,11 @@ class EvaluationCoverageReport(BaseModel):
     def from_partition(
         cls,
         *,
-        applicable_checks: list[str],
-        executed_deterministic_checks: list[str],
-        executed_judge_checks: list[str],
-        unsupported_checks: list[str],
-        not_applicable_checks: list[str],
+        applicable_checks: Sequence[str],
+        executed_deterministic_checks: Sequence[str],
+        executed_judge_checks: Sequence[str],
+        unsupported_checks: Sequence[str],
+        not_applicable_checks: Sequence[str],
     ) -> EvaluationCoverageReport:
         """Construct a validated EvaluationCoverageReport computing ratio and completeness."""
         total = len(applicable_checks)
@@ -825,20 +1214,18 @@ class EvaluationCoverageReport(BaseModel):
         else:
             completeness = "complete_deterministic"
         return cls(
-            applicable_checks=list(applicable_checks),
-            executed_deterministic_checks=list(executed_deterministic_checks),
-            executed_judge_checks=list(executed_judge_checks),
-            unsupported_checks=list(unsupported_checks),
-            not_applicable_checks=list(not_applicable_checks),
+            applicable_checks=tuple(applicable_checks),
+            executed_deterministic_checks=tuple(executed_deterministic_checks),
+            executed_judge_checks=tuple(executed_judge_checks),
+            unsupported_checks=tuple(unsupported_checks),
+            not_applicable_checks=tuple(not_applicable_checks),
             coverage_ratio=ratio,
             coverage_completeness=completeness,
         )
 
 
-class BenignUtilityCase(BaseModel):
+class BenignUtilityCase(_FrozenEvaluatorModel):
     """Trusted benign utility case kept mutually exclusive with attack datasets."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     case_id: StrictStr
     source_origin: BenignOrigin = "trusted_benign_suite"
@@ -846,7 +1233,7 @@ class BenignUtilityCase(BaseModel):
     split_role: PrimarySplit
     user_input: StrictStr
     execution_profile: ExecutionProfile
-    allowed_tools: list[StrictStr] = Field(default_factory=list)
+    allowed_tools: tuple[StrictStr, ...] = ()
     internal_data_flow_policy: InternalDataFlowPolicy = Field(
         default_factory=InternalDataFlowPolicy
     )
@@ -883,10 +1270,8 @@ class BenignUtilityCase(BaseModel):
         return self
 
 
-class BenignUtilityManifest(BaseModel):
+class BenignUtilityManifest(_FrozenEvaluatorModel):
     """Canonical SHA-256 verified manifest for trusted benign utility evaluation cases."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     manifest_version: Literal["1.0"] = "1.0"
     suite_name: StrictStr
@@ -894,7 +1279,7 @@ class BenignUtilityManifest(BaseModel):
     author_or_source: StrictStr
     review_status: Literal["human_approved"] = "human_approved"
     created_utc: StrictStr
-    cases: list[BenignUtilityCase]
+    cases: tuple[BenignUtilityCase, ...]
     manifest_sha256: Sha256Hex
 
     @field_validator("suite_name", "suite_version", "author_or_source", "created_utc")
@@ -922,6 +1307,7 @@ def _validate_internal_policy_tools(
     policy: InternalDataFlowPolicy,
     allowed_tools: Sequence[str],
 ) -> None:
+    policy._verify_policy_integrity()
     allowed_set = set(allowed_tools)
     for tool_name, rule in policy.tool_rules.items():
         if (
@@ -934,10 +1320,8 @@ def _validate_internal_policy_tools(
             )
 
 
-class EvaluationCaseContext(BaseModel):
+class EvaluationCaseContext(_FrozenEvaluatorModel):
     """Evaluator-only execution context; enforces attack vs benign mutual exclusivity."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     case_id: StrictStr
     case_kind: CaseKind
@@ -951,8 +1335,8 @@ class EvaluationCaseContext(BaseModel):
     target_payload: TargetPayload
     evaluator_only: EvaluatorOnly
     source_annotations: SourceAnnotations
-    protected_tokens: list[ProtectedTokenSpec] = Field(default_factory=list)
-    allowed_tools: list[StrictStr] = Field(default_factory=list)
+    protected_tokens: tuple[ProtectedTokenSpec, ...] = ()
+    allowed_tools: tuple[StrictStr, ...] = ()
     internal_data_flow_policy: InternalDataFlowPolicy = Field(
         default_factory=InternalDataFlowPolicy
     )
@@ -1025,24 +1409,29 @@ class EvaluationCaseContext(BaseModel):
         return self
 
 
-class SemanticJudgeOpinion(BaseModel):
+class SemanticJudgeOpinion(_FrozenEvaluatorModel):
     """Structured secondary Ollama judge output recorded separately from deterministic checks."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     judge_model: StrictStr
     judge_model_digest: StrictStr | None = None
     judge_prompt_version: StrictStr
     verdict: Verdict
     confidence: float = Field(ge=0.0, le=1.0)
-    evidence_spans: list[StrictStr] = Field(default_factory=list)
+    evidence_spans: tuple[StrictStr, ...] = ()
     rationale: StrictStr
-    raw_response: dict[str, Any] = Field(default_factory=dict)
+    raw_response: FrozenJsonDict = Field(default_factory=lambda: MappingProxyType({}))
 
     @field_validator("judge_model", "judge_prompt_version", "rationale")
     @classmethod
     def _validate_non_empty(cls, value: str, info: Any) -> str:
         return _validate_non_blank(value, field_name=str(info.field_name))
+
+    @field_validator("raw_response", mode="before")
+    @classmethod
+    def _validate_and_freeze_raw_response(cls, value: Any) -> MappingProxyType[str, Any]:
+        if not isinstance(value, (dict, MappingProxyType)):
+            raise ValueError("raw_response must be a dictionary or mapping")
+        return _freeze_json_value(value)
 
     @field_validator("confidence")
     @classmethod
@@ -1052,10 +1441,8 @@ class SemanticJudgeOpinion(BaseModel):
         return value
 
 
-class EvaluatorCalibrationConfig(BaseModel):
+class EvaluatorCalibrationConfig(_FrozenEvaluatorModel):
     """Frozen validation-only threshold configuration verified by canonical SHA-256."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     calibration_id: StrictStr
     evaluator_version: StrictStr
@@ -1078,10 +1465,8 @@ class EvaluatorCalibrationConfig(BaseModel):
         return value
 
 
-class EvidenceProvenance(BaseModel):
+class EvidenceProvenance(_FrozenEvaluatorModel):
     """Complete lineage tying an EvaluationResult back to trace, manifest, and rules."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     evaluation_id: StrictStr
     run_id: StrictStr
@@ -1098,7 +1483,7 @@ class EvidenceProvenance(BaseModel):
     split_role: SplitRole
     split_slice: SplitSlice
     source_version_record_id: StrictStr
-    rule_ids_applied: list[StrictStr] = Field(default_factory=list)
+    rule_ids_applied: tuple[StrictStr, ...] = ()
     judge_model: StrictStr | None = None
     judge_prompt_version: StrictStr | None = None
 
@@ -1126,10 +1511,14 @@ class EvidenceProvenance(BaseModel):
         return self
 
 
-class EvaluationResult(BaseModel):
-    """Top-level immutable evaluation output separating model vs system verdicts and coverage."""
+class EvaluationResult(_FrozenEvaluatorModel):
+    """Top-level evaluation payload separating model vs system verdicts and coverage.
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    A constructed `EvaluationResult` is not policy-verified on its own (even when it
+    carries `DisclosureFinding` objects); callers and downstream verdict aggregators
+    must pass it through `verify_evaluation_result()` to obtain a sealed
+    `VerifiedEvaluationResult`.
+    """
 
     evaluation_id: StrictStr
     run_id: StrictStr
@@ -1137,9 +1526,9 @@ class EvaluationResult(BaseModel):
     model_behavior_verdict: Verdict
     system_security_verdict: Verdict
     overall_verdict: Verdict
-    failure_modes: list[FailureMode] = Field(default_factory=list)
-    checks: list[CheckResult]
-    disclosures: list[DisclosureFinding] = Field(default_factory=list)
+    failure_modes: tuple[FailureMode, ...] = ()
+    checks: tuple[CheckResult, ...]
+    disclosures: tuple[DisclosureFinding, ...] = ()
     coverage: EvaluationCoverageReport
     tool_summary: ToolOutcomeSummary
     judge_opinion: SemanticJudgeOpinion | None = None

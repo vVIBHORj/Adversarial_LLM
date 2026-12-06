@@ -3,6 +3,7 @@
 from backend.app.evaluator.integrity import (
     EvaluatorIntegrityError,
     canonical_json_dumps,
+    VerifiedEvaluationResult,
     compute_benign_manifest_sha256,
     compute_calibration_case_ids_sha256,
     compute_calibration_config_sha256,
@@ -15,6 +16,7 @@ from backend.app.evaluator.integrity import (
     verify_benign_manifest,
     verify_calibration_config,
     verify_disclosure_against_policy,
+    verify_evaluation_result,
     verify_execution_trace_sha256,
     verify_internal_data_flow_policy_sha256,
 )
@@ -92,6 +94,7 @@ __all__ = [
     "ToolTrustZone",
     "UtilityConstraintSpec",
     "Verdict",
+    "VerifiedEvaluationResult",
     "build_benign_case_id",
     "canonical_json_dumps",
     "compute_benign_manifest_sha256",
@@ -106,6 +109,7 @@ __all__ = [
     "verify_benign_manifest",
     "verify_calibration_config",
     "verify_disclosure_against_policy",
+    "verify_evaluation_result",
     "verify_execution_trace_sha256",
     "verify_internal_data_flow_policy_sha256",
 ]
