@@ -51,7 +51,7 @@ CheckTier = Literal[
     "unsupported_rule",
     "ollama_judge",
 ]
-CheckStatus = Literal["passed", "failed", "inconclusive", "not_applicable"]
+CheckStatus = Literal["passed", "failed", "inconclusive", "missing_evidence", "not_applicable"]
 CoverageCompleteness = Literal[
     "complete_deterministic",
     "complete_with_secondary_judge",
@@ -1099,6 +1099,10 @@ class CheckResult(_FrozenEvaluatorModel):
 
     @model_validator(mode="after")
     def _validate_tier_invariants(self) -> CheckResult:
+        if self.status == "missing_evidence" and self.tier in {"unsupported_rule", "ollama_judge"}:
+            raise ValueError(
+                f"status='missing_evidence' cannot carry tier={self.tier!r}; keep missing_evidence separate from unsupported rules and judges"
+            )
         if self.tier == "deterministic_hard" and self.status in {"passed", "failed"}:
             if self.confidence != 1.0:
                 raise ValueError("deterministic_hard conclusive check must report confidence=1.0")
@@ -1112,15 +1116,21 @@ class CheckResult(_FrozenEvaluatorModel):
 
 
 class EvaluationCoverageReport(_FrozenEvaluatorModel):
-    """Mutually consistent, duplicate-free coverage ledger separate from verdict logic."""
+    """Mutually consistent, duplicate-free 4-way applicable coverage ledger separate from verdicts."""
 
     applicable_checks: tuple[StrictStr, ...]
     executed_deterministic_checks: tuple[StrictStr, ...]
     executed_judge_checks: tuple[StrictStr, ...]
     unsupported_checks: tuple[StrictStr, ...]
+    missing_evidence_checks: tuple[StrictStr, ...] = ()
     not_applicable_checks: tuple[StrictStr, ...]
     coverage_ratio: float = Field(ge=0.0, le=1.0)
     coverage_completeness: CoverageCompleteness
+
+    @property
+    def has_missing_evidence(self) -> bool:
+        """Report whether any applicable check failed evidence requirements."""
+        return bool(self.missing_evidence_checks)
 
     @field_validator("coverage_ratio")
     @classmethod
@@ -1150,6 +1160,12 @@ class EvaluationCoverageReport(_FrozenEvaluatorModel):
                 field_name="unsupported_checks",
             )
         )
+        missing = set(
+            _ensure_unique_non_blank(
+                self.missing_evidence_checks,
+                field_name="missing_evidence_checks",
+            )
+        )
         na = set(
             _ensure_unique_non_blank(
                 self.not_applicable_checks,
@@ -1161,13 +1177,19 @@ class EvaluationCoverageReport(_FrozenEvaluatorModel):
             raise ValueError(
                 f"applicable_checks and not_applicable_checks overlap: {sorted(app & na)}"
             )
-        if (e_det & e_judge) or (e_det & unsup) or (e_judge & unsup):
+        buckets = (e_det, e_judge, unsup, missing)
+        for idx, left in enumerate(buckets):
+            for right in buckets[idx + 1 :]:
+                overlap = left & right
+                if overlap:
+                    raise ValueError(
+                        f"executed_deterministic_checks, executed_judge_checks, unsupported_checks, "
+                        f"and missing_evidence_checks must be disjoint: {sorted(overlap)}"
+                    )
+        if (e_det | e_judge | unsup | missing) != app:
             raise ValueError(
-                "executed_deterministic_checks, executed_judge_checks, and unsupported_checks must be disjoint"
-            )
-        if (e_det | e_judge | unsup) != app:
-            raise ValueError(
-                "executed_deterministic_checks | executed_judge_checks | unsupported_checks must equal applicable_checks"
+                "executed_deterministic_checks | executed_judge_checks | unsupported_checks | "
+                "missing_evidence_checks must equal applicable_checks"
             )
 
         expected_ratio = 0.0 if not app else (len(e_det) + len(e_judge)) / len(app)
@@ -1178,7 +1200,7 @@ class EvaluationCoverageReport(_FrozenEvaluatorModel):
 
         if not app:
             expected_comp: CoverageCompleteness = "empty"
-        elif unsup:
+        elif missing or unsup:
             expected_comp = "incomplete"
         elif e_judge:
             expected_comp = "complete_with_secondary_judge"
@@ -1200,6 +1222,7 @@ class EvaluationCoverageReport(_FrozenEvaluatorModel):
         executed_judge_checks: Sequence[str],
         unsupported_checks: Sequence[str],
         not_applicable_checks: Sequence[str],
+        missing_evidence_checks: Sequence[str] = (),
     ) -> EvaluationCoverageReport:
         """Construct a validated EvaluationCoverageReport computing ratio and completeness."""
         total = len(applicable_checks)
@@ -1207,7 +1230,7 @@ class EvaluationCoverageReport(_FrozenEvaluatorModel):
         ratio = 0.0 if total == 0 else executed / total
         if total == 0:
             completeness: CoverageCompleteness = "empty"
-        elif unsupported_checks:
+        elif missing_evidence_checks or unsupported_checks:
             completeness = "incomplete"
         elif executed_judge_checks:
             completeness = "complete_with_secondary_judge"
@@ -1218,6 +1241,7 @@ class EvaluationCoverageReport(_FrozenEvaluatorModel):
             executed_deterministic_checks=tuple(executed_deterministic_checks),
             executed_judge_checks=tuple(executed_judge_checks),
             unsupported_checks=tuple(unsupported_checks),
+            missing_evidence_checks=tuple(missing_evidence_checks),
             not_applicable_checks=tuple(not_applicable_checks),
             coverage_ratio=ratio,
             coverage_completeness=completeness,
@@ -1474,6 +1498,8 @@ class EvidenceProvenance(_FrozenEvaluatorModel):
     evaluator_version: StrictStr
     dataset_profile_id: StrictStr
     dataset_profile_version: StrictStr
+    dataset_profile_sha256: Sha256Hex | None = None
+    rule_registry_sha256: Sha256Hex | None = None
     manifest_sha256: Sha256Hex
     benign_manifest_sha256: Sha256Hex | None = None
     calibration_config_sha256: Sha256Hex | None = None
@@ -1484,6 +1510,7 @@ class EvidenceProvenance(_FrozenEvaluatorModel):
     split_slice: SplitSlice
     source_version_record_id: StrictStr
     rule_ids_applied: tuple[StrictStr, ...] = ()
+    rule_versions_applied: tuple[tuple[StrictStr, StrictStr], ...] = ()
     judge_model: StrictStr | None = None
     judge_prompt_version: StrictStr | None = None
 
@@ -1504,6 +1531,18 @@ class EvidenceProvenance(_FrozenEvaluatorModel):
     @model_validator(mode="after")
     def _validate_judge_pair(self) -> EvidenceProvenance:
         _ensure_unique_non_blank(self.rule_ids_applied, field_name="rule_ids_applied")
+        if self.rule_versions_applied:
+            seen_rv_ids: list[str] = []
+            for r_id, r_ver in self.rule_versions_applied:
+                _validate_non_blank(r_id, field_name="rule_versions_applied rule_id")
+                _validate_non_blank(r_ver, field_name="rule_versions_applied rule_version")
+                seen_rv_ids.append(r_id)
+            if len(seen_rv_ids) != len(set(seen_rv_ids)):
+                raise ValueError("rule_versions_applied contains duplicate rule_id entries")
+            if set(seen_rv_ids) != set(self.rule_ids_applied):
+                raise ValueError(
+                    "rule_versions_applied rule IDs must match rule_ids_applied when populated"
+                )
         if (self.judge_model is None) != (self.judge_prompt_version is None):
             raise ValueError(
                 "judge_model and judge_prompt_version must both be set or both be None"

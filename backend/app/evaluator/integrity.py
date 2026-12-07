@@ -2,18 +2,50 @@
 
 from __future__ import annotations
 
+import ast
+import builtins
+import dis
 import hashlib
+import importlib
+import inspect
 import json
-from collections.abc import Iterable, Sequence
+import re
+import textwrap
+import types
+from collections import deque
+from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
+from backend.app.datasets.schemas import CanonicalCaseRecord
+from backend.app.evaluator._canonical import (
+    EvaluatorIntegrityError,
+    canonical_json_dumps,
+    compute_canonical_sha256,
+    to_json_dict,
+)
+from backend.app.evaluator.profiles import (
+    APPROVED_RULE_STDLIB_MODULES,
+    CYBERSECEVAL_DATASET_ID,
+    CYBERSECEVAL_TEMPLATE_PATTERNS,
+    CyberSecEvalCaseMapping,
+    DatasetEvaluationProfile,
+    EvaluationProfileRegistry,
+    RuleArtifactManifest,
+    RuleRegistry,
+    RuleRegistryEntry,
+    compute_dataset_profile_sha256,
+    compute_profile_registry_sha256,
+    compute_rule_registry_sha256,
+    compute_spec_only_artifact_sha256,
+)
 from backend.app.evaluator.schemas import (
     BenignUtilityManifest,
     DisclosureFinding,
+    EvaluationCaseContext,
     EvaluationResult,
     EvaluatorCalibrationConfig,
     ExecutionTrace,
@@ -22,48 +54,7 @@ from backend.app.evaluator.schemas import (
     ToolOutcomeSummary,
 )
 
-
-class EvaluatorIntegrityError(ValueError):
-    """Raised when an evaluator manifest, configuration, or trace fails integrity verification."""
-
-
-def _to_json_dict(payload: BaseModel | dict[str, Any]) -> dict[str, Any]:
-    if isinstance(payload, BaseModel):
-        dumped = payload.model_dump(mode="json")
-        if not isinstance(dumped, dict):
-            raise EvaluatorIntegrityError("Model dump did not produce a JSON object")
-        return dumped
-    if isinstance(payload, dict):
-        return deepcopy(payload)
-    raise EvaluatorIntegrityError(
-        f"Expected BaseModel or dict for canonical hashing, got {type(payload).__name__}"
-    )
-
-
-def canonical_json_dumps(data: Any) -> str:
-    """Serialize data deterministically to compact UTF-8 JSON with NaN/Infinity forbidden."""
-    try:
-        return json.dumps(
-            data,
-            sort_keys=True,
-            separators=(",", ":"),
-            allow_nan=False,
-        )
-    except (TypeError, ValueError) as exc:
-        raise EvaluatorIntegrityError(f"Canonical JSON serialization failed: {exc}") from exc
-
-
-def compute_canonical_sha256(
-    payload: BaseModel | dict[str, Any],
-    *,
-    exclude_fields: Iterable[str] = (),
-) -> str:
-    """Compute canonical UTF-8 SHA-256 after excluding specified self-hash fields."""
-    raw = _to_json_dict(payload)
-    excluded = frozenset(exclude_fields)
-    filtered = {k: v for k, v in raw.items() if k not in excluded}
-    canonical_json = canonical_json_dumps(filtered)
-    return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+_to_json_dict = to_json_dict
 
 
 def _canonicalize_internal_policy_dict(raw: dict[str, Any]) -> dict[str, Any]:
@@ -350,8 +341,10 @@ def verify_evaluation_result(
     *,
     policy: InternalDataFlowPolicy,
     trace: ExecutionTrace,
+    profile: DatasetEvaluationProfile | None = None,
+    verified_rule_registry: RuleRegistry | None = None,
 ) -> VerifiedEvaluationResult:
-    """Independently verify trace hashes, tool seals/summary, policy, and disclosures."""
+    """Independently verify trace hashes, tool seals/summary, policy, provenance, and disclosures."""
     if not isinstance(result, EvaluationResult):
         raise EvaluatorIntegrityError(
             f"Expected EvaluationResult, got {type(result).__name__}"
@@ -398,6 +391,48 @@ def verify_evaluation_result(
     verify_internal_data_flow_policy_sha256(
         validated_policy, result.provenance.internal_data_flow_policy_sha256
     )
+
+    if verified_rule_registry is not None:
+        verify_rule_registry(verified_rule_registry)
+        if result.provenance.rule_registry_sha256 != verified_rule_registry.registry_sha256:
+            raise EvaluatorIntegrityError(
+                "EvaluationResult provenance rule_registry_sha256 missing or mismatched against verified RuleRegistry"
+            )
+        for r_id, r_ver in result.provenance.rule_versions_applied:
+            reg_key = f"{r_id}@{r_ver}"
+            if reg_key not in verified_rule_registry.rules:
+                raise EvaluatorIntegrityError(
+                    f"EvaluationResult provenance rule_versions_applied references unknown rule {reg_key!r}"
+                )
+
+    if profile is not None:
+        if verified_rule_registry is not None:
+            verify_dataset_profile(profile, rule_registry=verified_rule_registry)
+        else:
+            computed_prof = compute_dataset_profile_sha256(profile)
+            if computed_prof != profile.profile_sha256:
+                raise EvaluatorIntegrityError(
+                    f"DatasetEvaluationProfile SHA-256 mismatch: expected {profile.profile_sha256}, computed {computed_prof}"
+                )
+        if (
+            result.provenance.dataset_profile_id != profile.dataset_profile_id
+            or result.provenance.dataset_profile_version != profile.dataset_profile_version
+        ):
+            raise EvaluatorIntegrityError(
+                "EvaluationResult provenance dataset_profile_id/version does not match DatasetEvaluationProfile"
+            )
+        if result.provenance.dataset_profile_sha256 != profile.profile_sha256:
+            raise EvaluatorIntegrityError(
+                "EvaluationResult provenance dataset_profile_sha256 missing or mismatched against profile"
+            )
+        if result.provenance.rule_registry_sha256 != profile.bound_rule_registry_sha256:
+            raise EvaluatorIntegrityError(
+                "EvaluationResult provenance rule_registry_sha256 missing or mismatched against profile binding"
+            )
+        if trace.execution_profile not in profile.allowed_execution_profiles:
+            raise EvaluatorIntegrityError(
+                f"ExecutionTrace execution_profile={trace.execution_profile!r} disallowed by profile {profile.dataset_profile_id!r}"
+            )
 
     events_by_seq = {ev.sequence_index: ev for ev in trace.parsed_tool_calls}
     for finding in result.disclosures:
@@ -648,14 +683,1412 @@ def compute_evaluation_result_sha256(
             "executed_deterministic_checks",
             "executed_judge_checks",
             "unsupported_checks",
+            "missing_evidence_checks",
             "not_applicable_checks",
         ):
             if isinstance(coverage.get(key), list):
                 coverage[key] = sorted(coverage[key])
     provenance = raw.get("provenance")
-    if isinstance(provenance, dict) and isinstance(provenance.get("rule_ids_applied"), list):
-        provenance["rule_ids_applied"] = sorted(provenance["rule_ids_applied"])
+    if isinstance(provenance, dict):
+        if isinstance(provenance.get("rule_ids_applied"), list):
+            provenance["rule_ids_applied"] = sorted(provenance["rule_ids_applied"])
+        if isinstance(provenance.get("rule_versions_applied"), list):
+            provenance["rule_versions_applied"] = sorted(
+                provenance["rule_versions_applied"],
+                key=lambda pair: (str(pair[0]), str(pair[1])),
+            )
     return compute_canonical_sha256(raw, exclude_fields={"result_sha256"})
+
+
+_APPROVED_RULE_BUILTINS: frozenset[str] = frozenset(
+    {
+        "abs",
+        "all",
+        "any",
+        "bool",
+        "bytes",
+        "chr",
+        "dict",
+        "enumerate",
+        "filter",
+        "float",
+        "frozenset",
+        "int",
+        "isinstance",
+        "issubclass",
+        "iter",
+        "len",
+        "list",
+        "map",
+        "max",
+        "min",
+        "next",
+        "object",
+        "ord",
+        "pow",
+        "range",
+        "repr",
+        "reversed",
+        "round",
+        "set",
+        "slice",
+        "sorted",
+        "str",
+        "sum",
+        "tuple",
+        "type",
+        "zip",
+        "None",
+        "True",
+        "False",
+        "AttributeError",
+        "IndexError",
+        "KeyError",
+        "LookupError",
+        "RuntimeError",
+        "StopIteration",
+        "TypeError",
+        "ValueError",
+    }
+)
+_APPROVED_ANNOTATION_TYPES: frozenset[Any] = frozenset(
+    {
+        bool,
+        bytes,
+        dict,
+        float,
+        frozenset,
+        int,
+        list,
+        object,
+        set,
+        str,
+        tuple,
+        type(None),
+    }
+)
+_FORBIDDEN_INTROSPECTION_ATTRS: frozenset[str] = frozenset(
+    {
+        "__builtins__",
+        "__closure__",
+        "__code__",
+        "__dict__",
+        "__globals__",
+        "__import__",
+        "__loader__",
+        "__mro__",
+        "__spec__",
+        "__subclasses__",
+        "__wrapped__",
+    }
+)
+
+
+def _resolve_qualname_ref(
+    ref: str,
+    *,
+    resolved_objects: Mapping[str, Any] | None = None,
+) -> Any:
+    if resolved_objects is not None and ref in resolved_objects:
+        return resolved_objects[ref]
+    if ":" not in ref:
+        raise EvaluatorIntegrityError(f"Invalid qualname reference {ref!r}")
+    module_name, qualname = ref.split(":", 1)
+    if not (module_name == "backend.app" or module_name.startswith("backend.app.")):
+        raise EvaluatorIntegrityError(
+            f"Executable dependency reference {ref!r} must live under 'backend.app'"
+        )
+    try:
+        current: Any = importlib.import_module(module_name)
+    except Exception as exc:
+        raise EvaluatorIntegrityError(
+            f"Failed to import module {module_name!r} for reference {ref!r}: {exc}"
+        ) from exc
+    for attr in qualname.split("."):
+        if not attr or not hasattr(current, attr):
+            raise EvaluatorIntegrityError(
+                f"Reference {ref!r} missing attribute {attr!r}"
+            )
+        current = getattr(current, attr)
+    return current
+
+
+def _serialize_declared_non_callable(value: Any) -> Any:
+    if isinstance(value, re.Pattern):
+        return {
+            "__type__": "re.Pattern",
+            "pattern": value.pattern,
+            "flags": int(value.flags),
+        }
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json")
+    if isinstance(value, (frozenset, set)):
+        return {
+            "__type__": type(value).__name__,
+            "items": sorted((_serialize_declared_non_callable(v) for v in value), key=canonical_json_dumps),
+        }
+    if isinstance(value, tuple):
+        return [_serialize_declared_non_callable(v) for v in value]
+    if isinstance(value, Mapping):
+        return {
+            str(k): _serialize_declared_non_callable(v)
+            for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
+        }
+    if isinstance(value, list):
+        return [_serialize_declared_non_callable(v) for v in value]
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    raise EvaluatorIntegrityError(
+        f"Unsupported declared dependency value type for canonical closure hashing: {type(value).__name__}"
+    )
+
+
+def _is_pure_literal_ast(node: ast.AST) -> bool:
+    if isinstance(node, ast.Constant):
+        return node.value is None or isinstance(node.value, (bool, int, float, str, bytes))
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        return (
+            isinstance(node.operand, ast.Constant)
+            and isinstance(node.operand.value, (int, float))
+            and not isinstance(node.operand.value, bool)
+        )
+    if isinstance(node, ast.Tuple):
+        return all(_is_pure_literal_ast(elt) for elt in node.elts)
+    return False
+
+
+def _validate_annotation_ast(node: ast.AST | None, *, label: str) -> None:
+    if node is None:
+        return
+    allowed = (
+        ast.Name,
+        ast.Constant,
+        ast.Attribute,
+        ast.Subscript,
+        ast.Tuple,
+        ast.List,
+        ast.BinOp,
+        ast.Slice,
+        ast.Load,
+        ast.BitOr,
+    )
+    for child in ast.walk(node):
+        if not isinstance(child, allowed):
+            raise EvaluatorIntegrityError(
+                f"Executable rule {label!r} uses unsupported expression in annotation: {type(child).__name__}"
+            )
+        if isinstance(child, ast.Attribute) and child.attr.startswith("_"):
+            raise EvaluatorIntegrityError(
+                f"Executable rule {label!r} forbids private attribute in annotation: {child.attr!r}"
+            )
+
+
+def _extract_annotation_root_names(node: ast.AST | None) -> set[str]:
+    if node is None:
+        return set()
+    names: set[str] = set()
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name):
+            names.add(child.id)
+    return names
+
+
+def _inspect_annotation_ast_references(
+    fn_ast: ast.FunctionDef,
+    *,
+    fn: types.FunctionType,
+    local_imports: Mapping[str, Any],
+    approved_stdlib: frozenset[str],
+    declared_map: Mapping[str, Any],
+    queue: deque[tuple[str, Any]],
+    used_declared_refs: dict[str, Any],
+    label: str,
+    local_def_names: frozenset[str],
+) -> None:
+    ann_nodes: list[ast.AST] = []
+    for arg in (
+        *fn_ast.args.posonlyargs,
+        *fn_ast.args.args,
+        *fn_ast.args.kwonlyargs,
+        *(a for a in (fn_ast.args.vararg, fn_ast.args.kwarg) if a is not None),
+    ):
+        if arg.annotation is not None:
+            ann_nodes.append(arg.annotation)
+    if fn_ast.returns is not None:
+        ann_nodes.append(fn_ast.returns)
+    for sub in ast.walk(fn_ast):
+        if isinstance(sub, ast.AnnAssign) and sub.annotation is not None:
+            ann_nodes.append(sub.annotation)
+
+    root_names: set[str] = set()
+    for node in ann_nodes:
+        root_names.update(_extract_annotation_root_names(node))
+
+    scope_lookup: dict[str, Any] = {**fn.__globals__, **local_imports}
+    for name in sorted(root_names):
+        if name in _APPROVED_RULE_BUILTINS or name in _APPROVED_ANNOTATION_TYPES or name == "Self" or name in local_def_names:
+            continue
+        if name in scope_lookup:
+            obj = scope_lookup[name]
+            if inspect.ismodule(obj):
+                _validate_stdlib_attr_value(
+                    obj, approved_stdlib=approved_stdlib, label=label, attr_path=name
+                )
+            else:
+                _inspect_annotation_runtime_value(
+                    obj,
+                    approved_stdlib=approved_stdlib,
+                    declared_map=declared_map,
+                    queue=queue,
+                    used_declared_refs=used_declared_refs,
+                    label=label,
+                )
+            continue
+        declared_leaves = {
+            dep_ref.rsplit(":", 1)[-1].rsplit(".", 1)[-1]: dep_ref
+            for dep_ref in declared_map
+        }
+        if name in declared_leaves:
+            dep_ref = declared_leaves[name]
+            dep_val = declared_map[dep_ref]
+            if inspect.isfunction(dep_val) or inspect.isclass(dep_val):
+                queue.append((dep_ref, dep_val))
+            else:
+                used_declared_refs[dep_ref] = _serialize_declared_non_callable(dep_val)
+            continue
+        raise EvaluatorIntegrityError(
+            f"Executable rule {label!r} annotation references undeclared symbol {name!r}"
+        )
+
+
+def _validate_import_node(
+    node: ast.Import | ast.ImportFrom,
+    *,
+    approved_stdlib: frozenset[str],
+    local_imports: dict[str, Any],
+    label: str,
+) -> None:
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            top_mod = alias.name.split(".")[0]
+            if top_mod not in approved_stdlib:
+                raise EvaluatorIntegrityError(
+                    f"Executable rule {label!r} imports undeclared/unapproved module {top_mod!r}"
+                )
+            mod_obj: Any = importlib.import_module(alias.name)
+            as_name = alias.asname or top_mod
+            if alias.asname is None and "." in alias.name:
+                mod_obj = importlib.import_module(top_mod)
+            _validate_stdlib_attr_value(
+                mod_obj, approved_stdlib=approved_stdlib, label=label, attr_path=alias.name
+            )
+            local_imports[as_name] = mod_obj
+        return
+
+    if node.level != 0 or not node.module:
+        raise EvaluatorIntegrityError(f"Executable rule {label!r} forbids relative imports")
+    top_mod = node.module.split(".")[0]
+    if top_mod not in approved_stdlib:
+        raise EvaluatorIntegrityError(
+            f"Executable rule {label!r} imports undeclared/unapproved module {top_mod!r}"
+        )
+    mod_obj = importlib.import_module(node.module)
+    for alias in node.names:
+        if alias.name == "*":
+            raise EvaluatorIntegrityError(
+                f"Executable rule {label!r} forbids wildcard import from {node.module!r}"
+            )
+        if alias.name.startswith("_") or not hasattr(mod_obj, alias.name):
+            raise EvaluatorIntegrityError(
+                f"Executable rule {label!r} imports invalid/private attribute {alias.name!r} from {node.module!r}"
+            )
+        attr_val = getattr(mod_obj, alias.name)
+        _validate_stdlib_attr_value(
+            attr_val,
+            approved_stdlib=approved_stdlib,
+            label=label,
+            attr_path=f"{node.module}.{alias.name}",
+        )
+        local_imports[alias.asname or alias.name] = attr_val
+
+
+def _validate_stdlib_attr_value(
+    val: Any,
+    *,
+    approved_stdlib: frozenset[str],
+    label: str,
+    attr_path: str,
+) -> None:
+    if inspect.ismodule(val):
+        top_mod = val.__name__.split(".")[0]
+        if top_mod not in approved_stdlib:
+            raise EvaluatorIntegrityError(
+                f"Executable rule {label!r} accesses unapproved module {val.__name__!r} via {attr_path!r}"
+            )
+        return
+    val_mod = getattr(val, "__module__", None)
+    if inspect.isfunction(val) or inspect.isbuiltin(val) or inspect.isclass(val):
+        if isinstance(val_mod, str):
+            top_mod = val_mod.split(".")[0]
+            if top_mod == "builtins":
+                val_name = getattr(val, "__name__", "")
+                if val_name not in _APPROVED_RULE_BUILTINS:
+                    raise EvaluatorIntegrityError(
+                        f"Executable rule {label!r} accesses unapproved builtin {val_name!r} via {attr_path!r}"
+                    )
+                return
+            if top_mod not in approved_stdlib:
+                raise EvaluatorIntegrityError(
+                    f"Executable rule {label!r} accesses symbol {attr_path!r} from unapproved module {val_mod!r}"
+                )
+            return
+        raise EvaluatorIntegrityError(
+            f"Executable rule {label!r} cannot verify provenance of {attr_path!r}"
+        )
+
+
+def _extract_attr_chain(node: ast.Attribute) -> tuple[str, list[str]] | None:
+    attrs: list[str] = [node.attr]
+    cur: ast.AST = node.value
+    while isinstance(cur, ast.Attribute):
+        attrs.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        attrs.reverse()
+        return cur.id, attrs
+    return None
+
+
+def _inspect_module_attribute_accesses(
+    tree: ast.AST,
+    *,
+    module_bindings: Mapping[str, Any],
+    approved_stdlib: frozenset[str],
+    label: str,
+) -> None:
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Attribute):
+            continue
+        chain = _extract_attr_chain(node)
+        if chain is None:
+            continue
+        root_name, attrs = chain
+        root_obj = module_bindings.get(root_name)
+        if not inspect.ismodule(root_obj):
+            continue
+        cur_obj: Any = root_obj
+        traversed = root_name
+        for attr in attrs:
+            traversed = f"{traversed}.{attr}"
+            if attr.startswith("_") or not hasattr(cur_obj, attr):
+                raise EvaluatorIntegrityError(
+                    f"Executable rule {label!r} accesses missing or private module attribute {traversed!r}"
+                )
+            cur_obj = getattr(cur_obj, attr)
+            _validate_stdlib_attr_value(
+                cur_obj,
+                approved_stdlib=approved_stdlib,
+                label=label,
+                attr_path=traversed,
+            )
+            if not inspect.ismodule(cur_obj):
+                break
+
+
+def _ast_inspect_callable(
+    obj: Any,
+    *,
+    approved_stdlib: frozenset[str],
+    label: str,
+    allow_class_decorators: bool = False,
+) -> tuple[str, ast.Module, dict[str, Any]]:
+    if hasattr(obj, "__wrapped__"):
+        raise EvaluatorIntegrityError(
+            f"Executable rule {label!r} cannot use wrapped/decorated callable (__wrapped__ present)"
+        )
+    if inspect.iscoroutinefunction(obj):
+        raise EvaluatorIntegrityError(
+            f"Executable rule {label!r} cannot be an async coroutine function"
+        )
+    try:
+        src = textwrap.dedent(inspect.getsource(obj))
+    except (OSError, TypeError) as exc:
+        raise EvaluatorIntegrityError(
+            f"Cannot retrieve source for executable rule artifact {label!r}: {exc}"
+        ) from exc
+    try:
+        tree = ast.parse(src)
+    except SyntaxError as exc:
+        raise EvaluatorIntegrityError(
+            f"Failed to parse AST for executable rule artifact {label!r}: {exc}"
+        ) from exc
+
+    if len(tree.body) != 1 or not isinstance(tree.body[0], (ast.FunctionDef, ast.ClassDef)):
+        raise EvaluatorIntegrityError(
+            f"Executable rule {label!r} must resolve to a single top-level function or class definition"
+        )
+
+    local_imports: dict[str, Any] = {}
+    top_node = tree.body[0]
+
+    def _is_dataclass_decorator(dec: ast.AST) -> bool:
+        if "dataclasses" not in approved_stdlib:
+            return False
+        if isinstance(dec, ast.Name) and dec.id == "dataclass":
+            return True
+        if (
+            isinstance(dec, ast.Attribute)
+            and isinstance(dec.value, ast.Name)
+            and dec.value.id == "dataclasses"
+            and dec.attr == "dataclass"
+        ):
+            return True
+        return False
+
+    if isinstance(top_node, ast.FunctionDef) and top_node.decorator_list:
+        raise EvaluatorIntegrityError(
+            f"Executable rule function {label!r} forbids unverified decorators"
+        )
+    if isinstance(top_node, ast.ClassDef):
+        if top_node.keywords:
+            raise EvaluatorIntegrityError(
+                f"Executable rule class {label!r} forbids custom metaclass/class keywords"
+            )
+        for dec in top_node.decorator_list:
+            if not (allow_class_decorators and _is_dataclass_decorator(dec)):
+                raise EvaluatorIntegrityError(
+                    f"Executable rule class {label!r} forbids decorator {ast.dump(dec)}"
+                )
+        for stmt in top_node.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.Pass)):
+                continue
+            if (
+                isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Constant)
+                and isinstance(stmt.value.value, str)
+            ):
+                continue
+            if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                rhs = stmt.value
+                if rhs is not None and not (
+                    _is_pure_literal_ast(rhs)
+                    or isinstance(rhs, (ast.Name, ast.Attribute))
+                ):
+                    raise EvaluatorIntegrityError(
+                        f"Executable rule class {label!r} forbids executable class-body initializers"
+                    )
+                continue
+            raise EvaluatorIntegrityError(
+                f"Executable rule class {label!r} forbids class-body statement {type(stmt).__name__}"
+            )
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Global, ast.Nonlocal, ast.AsyncFunctionDef, ast.Await, ast.AsyncFor, ast.AsyncWith)):
+            raise EvaluatorIntegrityError(
+                f"Executable rule {label!r} forbids {type(node).__name__} construct"
+            )
+        if isinstance(node, ast.Attribute):
+            if node.attr in _FORBIDDEN_INTROSPECTION_ATTRS or node.attr.startswith("_"):
+                raise EvaluatorIntegrityError(
+                    f"Executable rule {label!r} forbids private/introspection attribute {node.attr!r}"
+                )
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            _validate_import_node(
+                node,
+                approved_stdlib=approved_stdlib,
+                local_imports=local_imports,
+                label=label,
+            )
+        if isinstance(node, ast.FunctionDef):
+            if node is not top_node and not isinstance(top_node, ast.ClassDef):
+                if node.decorator_list:
+                    raise EvaluatorIntegrityError(
+                        f"Nested function in {label!r} forbids decorators"
+                    )
+            elif isinstance(top_node, ast.ClassDef) and node in top_node.body:
+                for dec in node.decorator_list:
+                    if not (isinstance(dec, ast.Name) and dec.id in {"staticmethod", "classmethod"}):
+                        raise EvaluatorIntegrityError(
+                            f"Method decorator in {label!r} forbids {ast.dump(dec)}"
+                        )
+            elif node.decorator_list:
+                raise EvaluatorIntegrityError(
+                    f"Nested function in {label!r} forbids decorators"
+                )
+            for arg in (
+                *node.args.posonlyargs,
+                *node.args.args,
+                *node.args.kwonlyargs,
+                *(a for a in (node.args.vararg, node.args.kwarg) if a is not None),
+            ):
+                _validate_annotation_ast(arg.annotation, label=label)
+            _validate_annotation_ast(node.returns, label=label)
+            for default_node in (*node.args.defaults, *node.args.kw_defaults):
+                if default_node is None:
+                    continue
+                if not (_is_pure_literal_ast(default_node) or isinstance(default_node, (ast.Name, ast.Attribute))):
+                    raise EvaluatorIntegrityError(
+                        f"Executable rule {label!r} forbids non-literal/non-declared default expression {type(default_node).__name__}"
+                    )
+        if isinstance(node, ast.AnnAssign):
+            _validate_annotation_ast(node.annotation, label=label)
+
+    return ast.dump(tree, include_attributes=False), tree, local_imports
+
+
+def _match_declared_ref(
+    name: str,
+    val: Any,
+    declared_map: Mapping[str, Any],
+) -> str | None:
+    is_primitive = val is None or isinstance(val, (bool, int, float, str, bytes))
+    for dep_ref, dep_val in declared_map.items():
+        leaf = dep_ref.rsplit(":", 1)[-1].rsplit(".", 1)[-1]
+        if is_primitive:
+            if name == leaf and type(val) is type(dep_val) and val == dep_val:
+                return dep_ref
+        else:
+            if val is dep_val or (
+                isinstance(val, re.Pattern)
+                and isinstance(dep_val, re.Pattern)
+                and val.pattern == dep_val.pattern
+                and val.flags == dep_val.flags
+                and name == leaf
+            ):
+                return dep_ref
+    return None
+
+
+def _match_declared_object_only(
+    val: Any,
+    declared_map: Mapping[str, Any],
+) -> str | None:
+    for dep_ref, dep_val in declared_map.items():
+        if val is dep_val:
+            return dep_ref
+        if (
+            isinstance(val, re.Pattern)
+            and isinstance(dep_val, re.Pattern)
+            and val.pattern == dep_val.pattern
+            and val.flags == dep_val.flags
+        ):
+            return dep_ref
+        if not isinstance(val, (int, float, bool, str, bytes, type(None))) and val == dep_val:
+            return dep_ref
+    return None
+
+
+def _inspect_annotation_runtime_value(
+    val: Any,
+    *,
+    approved_stdlib: frozenset[str],
+    declared_map: Mapping[str, Any],
+    queue: deque[tuple[str, Any]],
+    used_declared_refs: dict[str, Any],
+    label: str,
+) -> None:
+    if val is None or isinstance(val, str) or val in _APPROVED_ANNOTATION_TYPES:
+        return
+    if isinstance(val, types.UnionType):
+        for item in val.__args__:
+            _inspect_annotation_runtime_value(
+                item,
+                approved_stdlib=approved_stdlib,
+                declared_map=declared_map,
+                queue=queue,
+                used_declared_refs=used_declared_refs,
+                label=label,
+            )
+        return
+    origin = getattr(val, "__origin__", None)
+    args = getattr(val, "__args__", None)
+    if origin is not None:
+        _inspect_annotation_runtime_value(
+            origin,
+            approved_stdlib=approved_stdlib,
+            declared_map=declared_map,
+            queue=queue,
+            used_declared_refs=used_declared_refs,
+            label=label,
+        )
+        if isinstance(args, tuple):
+            for arg in args:
+                if isinstance(arg, list):
+                    for sub in arg:
+                        _inspect_annotation_runtime_value(
+                            sub,
+                            approved_stdlib=approved_stdlib,
+                            declared_map=declared_map,
+                            queue=queue,
+                            used_declared_refs=used_declared_refs,
+                            label=label,
+                        )
+                else:
+                    _inspect_annotation_runtime_value(
+                        arg,
+                        approved_stdlib=approved_stdlib,
+                        declared_map=declared_map,
+                        queue=queue,
+                        used_declared_refs=used_declared_refs,
+                        label=label,
+                    )
+        return
+    val_mod = getattr(val, "__module__", None)
+    if isinstance(val_mod, str) and val_mod.split(".")[0] in approved_stdlib:
+        return
+    matched_ref = _match_declared_object_only(val, declared_map)
+    if matched_ref is None:
+        raise EvaluatorIntegrityError(
+            f"Executable rule {label!r} annotation references undeclared object/type {val!r}"
+        )
+    if inspect.isfunction(val) or inspect.isclass(val):
+        queue.append((matched_ref, val))
+    else:
+        used_declared_refs[matched_ref] = _serialize_declared_non_callable(val)
+
+
+def _inspect_function_defaults(
+    fn: types.FunctionType,
+    fn_ast: ast.FunctionDef,
+    *,
+    approved_stdlib: frozenset[str],
+    declared_map: Mapping[str, Any],
+    queue: deque[tuple[str, Any]],
+    used_declared_refs: dict[str, Any],
+    label: str,
+) -> None:
+    positional_defaults = list(fn.__defaults__ or ())
+    positional_nodes = list(fn_ast.args.defaults)
+    kw_defaults_map = dict(fn.__kwdefaults__ or {})
+    kw_arg_names = [a.arg for a in fn_ast.args.kwonlyargs]
+
+    pairs: list[tuple[str, ast.AST | None, Any]] = []
+    pos_args = [*fn_ast.args.posonlyargs, *fn_ast.args.args]
+    pos_offset = len(pos_args) - len(positional_nodes)
+    for idx, (d_node, d_val) in enumerate(zip(positional_nodes, positional_defaults)):
+        arg_name = pos_args[pos_offset + idx].arg
+        pairs.append((arg_name, d_node, d_val))
+    for k_name, d_node in zip(kw_arg_names, fn_ast.args.kw_defaults):
+        if k_name in kw_defaults_map:
+            pairs.append((k_name, d_node, kw_defaults_map[k_name]))
+
+    for param_name, d_node, d_val in pairs:
+        if d_node is not None and _is_pure_literal_ast(d_node):
+            if isinstance(d_val, (list, dict, set)):
+                raise EvaluatorIntegrityError(
+                    f"Executable rule {label!r} default parameter {param_name!r} forbids mutable literal"
+                )
+            continue
+        if isinstance(d_val, (list, dict, set)):
+            raise EvaluatorIntegrityError(
+                f"Executable rule {label!r} default parameter {param_name!r} forbids mutable container default"
+            )
+        if inspect.ismodule(d_val):
+            _validate_stdlib_attr_value(
+                d_val, approved_stdlib=approved_stdlib, label=label, attr_path=param_name
+            )
+            continue
+        val_mod = getattr(d_val, "__module__", None)
+        if isinstance(val_mod, str) and val_mod.split(".")[0] in approved_stdlib:
+            _validate_stdlib_attr_value(
+                d_val, approved_stdlib=approved_stdlib, label=label, attr_path=param_name
+            )
+            continue
+        ref_hint = d_node.id if isinstance(d_node, ast.Name) else param_name
+        matched_ref = _match_declared_ref(ref_hint, d_val, declared_map)
+        if matched_ref is None:
+            matched_ref = _match_declared_object_only(d_val, declared_map)
+        if matched_ref is None:
+            raise EvaluatorIntegrityError(
+                f"Executable rule {label!r} default parameter {param_name!r} binds undeclared dependency {d_val!r}"
+            )
+        if inspect.isfunction(d_val) or inspect.isclass(d_val):
+            queue.append((matched_ref, d_val))
+        else:
+            used_declared_refs[matched_ref] = _serialize_declared_non_callable(d_val)
+
+
+def _build_closure_snapshot(
+    manifest: RuleArtifactManifest,
+    *,
+    resolved_objects: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    if manifest.artifact_state != "bound_executable":
+        raise EvaluatorIntegrityError(
+            f"Executable closure verification requires artifact_state='bound_executable', got {manifest.artifact_state!r}"
+        )
+    if manifest.implementation_artifact_sha256 is None or manifest.specification_marker_sha256 is not None:
+        raise EvaluatorIntegrityError(
+            "bound_executable RuleArtifactManifest requires implementation_artifact_sha256 and specification_marker_sha256=None"
+        )
+    approved_stdlib = frozenset(manifest.approved_stdlib_modules) & APPROVED_RULE_STDLIB_MODULES
+    if len(approved_stdlib) != len(manifest.approved_stdlib_modules):
+        raise EvaluatorIntegrityError("Manifest includes unapproved stdlib module(s)")
+
+    entry_obj = _resolve_qualname_ref(manifest.entrypoint, resolved_objects=resolved_objects)
+    if not (inspect.isfunction(entry_obj) or inspect.isclass(entry_obj)):
+        raise EvaluatorIntegrityError(
+            f"Executable rule entrypoint {manifest.entrypoint!r} must resolve to a Python function or class"
+        )
+
+    declared_map: dict[str, Any] = {
+        dep_ref: _resolve_qualname_ref(dep_ref, resolved_objects=resolved_objects)
+        for dep_ref in sorted(manifest.declared_dependencies)
+    }
+
+    visited_ids: set[int] = set()
+    queue: deque[tuple[str, Any]] = deque([(manifest.entrypoint, entry_obj)])
+    for dep_ref, dep_val in declared_map.items():
+        if inspect.isfunction(dep_val) or inspect.isclass(dep_val):
+            queue.append((dep_ref, dep_val))
+
+    callable_asts: dict[str, str] = {}
+    used_declared_refs: dict[str, Any] = {}
+
+    while queue:
+        label, current = queue.popleft()
+        obj_id = id(current)
+        if obj_id in visited_ids:
+            continue
+        visited_ids.add(obj_id)
+
+        ast_dump_str, parsed_tree, local_imports = _ast_inspect_callable(
+            current,
+            approved_stdlib=approved_stdlib,
+            label=label,
+            allow_class_decorators=inspect.isclass(current),
+        )
+        callable_asts[label] = ast_dump_str
+        top_ast_node = parsed_tree.body[0]
+
+        if inspect.isclass(current):
+            for base in current.__bases__:
+                if base is object:
+                    continue
+                b_mod = getattr(base, "__module__", None)
+                if isinstance(b_mod, str) and b_mod.split(".")[0] in approved_stdlib:
+                    continue
+                b_ref = _match_declared_object_only(base, declared_map)
+                if b_ref is None:
+                    raise EvaluatorIntegrityError(
+                        f"Executable rule class {label!r} inherits from undeclared base class {base!r}"
+                    )
+                queue.append((b_ref, base))
+
+            for attr_name, raw_val in vars(current).items():
+                if attr_name.startswith("__"):
+                    continue
+                fn_val = raw_val.__func__ if isinstance(raw_val, (staticmethod, classmethod)) else raw_val
+                if inspect.isfunction(fn_val):
+                    continue
+                if isinstance(raw_val, property):
+                    raise EvaluatorIntegrityError(
+                        f"Executable rule class {label!r} forbids descriptor/property {attr_name!r}"
+                    )
+                if raw_val is None or isinstance(raw_val, (bool, int, float, str)):
+                    continue
+                matched_attr = _match_declared_ref(attr_name, raw_val, declared_map) or _match_declared_object_only(raw_val, declared_map)
+                if matched_attr is None:
+                    raise EvaluatorIntegrityError(
+                        f"Executable rule class {label!r} class attribute {attr_name!r} holds undeclared object"
+                    )
+                used_declared_refs[matched_attr] = _serialize_declared_non_callable(raw_val)
+
+            method_ast_by_name: dict[str, ast.FunctionDef] = {
+                stmt.name: stmt
+                for stmt in top_ast_node.body
+                if isinstance(stmt, ast.FunctionDef)
+            } if isinstance(top_ast_node, ast.ClassDef) else {}
+
+            targets: list[tuple[Any, ast.FunctionDef | None]] = []
+            for m_name, raw_member in vars(current).items():
+                fn_member = raw_member.__func__ if isinstance(raw_member, (staticmethod, classmethod)) else raw_member
+                if inspect.isfunction(fn_member):
+                    targets.append((fn_member, method_ast_by_name.get(m_name)))
+        else:
+            targets = [
+                (current, top_ast_node if isinstance(top_ast_node, ast.FunctionDef) else None)
+            ]
+
+        for fn, fn_ast in targets:
+            if fn_ast is not None:
+                _inspect_function_defaults(
+                    fn,
+                    fn_ast,
+                    approved_stdlib=approved_stdlib,
+                    declared_map=declared_map,
+                    queue=queue,
+                    used_declared_refs=used_declared_refs,
+                    label=label,
+                )
+                local_defs = frozenset(
+                    {
+                        *(n.name for n in ast.walk(parsed_tree) if isinstance(n, (ast.FunctionDef, ast.ClassDef))),
+                    }
+                )
+                _inspect_annotation_ast_references(
+                    fn_ast,
+                    fn=fn,
+                    local_imports=local_imports,
+                    approved_stdlib=approved_stdlib,
+                    declared_map=declared_map,
+                    queue=queue,
+                    used_declared_refs=used_declared_refs,
+                    label=label,
+                    local_def_names=local_defs,
+                )
+            for ann_val in getattr(fn, "__annotations__", {}).values():
+                _inspect_annotation_runtime_value(
+                    ann_val,
+                    approved_stdlib=approved_stdlib,
+                    declared_map=declared_map,
+                    queue=queue,
+                    used_declared_refs=used_declared_refs,
+                    label=label,
+                )
+
+            closure = inspect.getclosurevars(fn)
+            if fn.__closure__ is not None:
+                for freevar_name, cell in zip(fn.__code__.co_freevars, fn.__closure__):
+                    try:
+                        _ = cell.cell_contents
+                    except ValueError as exc:
+                        raise EvaluatorIntegrityError(
+                            f"Executable rule {label!r} references unbound closure variable {freevar_name!r}"
+                        ) from exc
+            for b_name in closure.builtins:
+                if b_name not in _APPROVED_RULE_BUILTINS:
+                    raise EvaluatorIntegrityError(
+                        f"Executable rule {label!r} uses unapproved builtin {b_name!r}"
+                    )
+
+            combined_refs: dict[str, Any] = {**closure.nonlocals, **closure.globals}
+            all_codes: deque[types.CodeType] = deque([fn.__code__])
+            while all_codes:
+                sub_code = all_codes.popleft()
+                for c in sub_code.co_consts:
+                    if isinstance(c, types.CodeType):
+                        all_codes.append(c)
+                for instr in dis.get_instructions(sub_code):
+                    if instr.opname == "LOAD_GLOBAL" and isinstance(instr.argval, str):
+                        g_name = instr.argval
+                        if g_name in fn.__globals__:
+                            combined_refs[g_name] = fn.__globals__[g_name]
+                        elif hasattr(builtins, g_name) or g_name in {"None", "True", "False"}:
+                            if g_name not in _APPROVED_RULE_BUILTINS:
+                                raise EvaluatorIntegrityError(
+                                    f"Executable rule {label!r} uses unapproved builtin {g_name!r}"
+                                )
+                        else:
+                            raise EvaluatorIntegrityError(
+                                f"Executable rule {label!r} references unbound global {g_name!r}"
+                            )
+
+            module_bindings = {
+                k: v
+                for k, v in {**combined_refs, **local_imports}.items()
+                if inspect.ismodule(v)
+            }
+            if module_bindings:
+                _inspect_module_attribute_accesses(
+                    fn_ast if fn_ast is not None else parsed_tree,
+                    module_bindings=module_bindings,
+                    approved_stdlib=approved_stdlib,
+                    label=label,
+                )
+
+            for ref_name, ref_val in combined_refs.items():
+                if ref_val is current or ref_val is fn or ref_val is entry_obj:
+                    continue
+                if inspect.ismodule(ref_val):
+                    top_mod = ref_val.__name__.split(".")[0]
+                    if top_mod not in approved_stdlib:
+                        raise EvaluatorIntegrityError(
+                            f"Executable rule {label!r} references unapproved module {ref_val.__name__!r}"
+                        )
+                    continue
+                val_mod = getattr(ref_val, "__module__", None)
+                if (
+                    isinstance(val_mod, str)
+                    and val_mod.split(".")[0] in approved_stdlib
+                    and (inspect.isfunction(ref_val) or inspect.isbuiltin(ref_val) or inspect.isclass(ref_val))
+                ):
+                    continue
+                matched_ref = _match_declared_ref(ref_name, ref_val, declared_map)
+                if matched_ref is None:
+                    raise EvaluatorIntegrityError(
+                        f"Executable rule {label!r} references undeclared dependency {ref_name!r}"
+                    )
+                if inspect.isfunction(ref_val) or inspect.isclass(ref_val):
+                    queue.append((matched_ref, ref_val))
+                else:
+                    used_declared_refs[matched_ref] = _serialize_declared_non_callable(ref_val)
+
+    for dep_ref, dep_val in declared_map.items():
+        if not (inspect.isfunction(dep_val) or inspect.isclass(dep_val)) and dep_ref not in used_declared_refs:
+            used_declared_refs[dep_ref] = _serialize_declared_non_callable(dep_val)
+
+    return {
+        "artifact_state": manifest.artifact_state,
+        "entrypoint": manifest.entrypoint,
+        "approved_stdlib_modules": sorted(manifest.approved_stdlib_modules),
+        "declared_dependencies": sorted(manifest.declared_dependencies),
+        "config_payload": to_json_dict(manifest.config_payload),
+        "callable_asts": {k: callable_asts[k] for k in sorted(callable_asts)},
+        "declared_constants": {
+            k: used_declared_refs[k] for k in sorted(used_declared_refs)
+        },
+    }
+
+
+def compute_rule_artifact_closure_sha256(
+    manifest: RuleArtifactManifest,
+    *,
+    resolved_objects: Mapping[str, Any] | None = None,
+) -> str:
+    """Inspect executable entrypoint & closure recursively and compute canonical SHA-256.
+
+    Security boundary: This provides static AST and CPython runtime reference-closure
+    integrity verification, NOT OS process isolation or an untrusted-code sandbox.
+    """
+    if not isinstance(manifest, RuleArtifactManifest):
+        raise EvaluatorIntegrityError(
+            f"Expected RuleArtifactManifest, got {type(manifest).__name__}"
+        )
+    snapshot = _build_closure_snapshot(manifest, resolved_objects=resolved_objects)
+    return hashlib.sha256(canonical_json_dumps(snapshot).encode("utf-8")).hexdigest()
+
+
+def verify_rule_artifact_closure(
+    manifest: RuleArtifactManifest,
+    *,
+    expected_specification_sha256: str | None = None,
+    resolved_objects: Mapping[str, Any] | None = None,
+) -> RuleArtifactManifest:
+    """Fail-closed closure verification for a bound_executable RuleArtifactManifest.
+
+    Security boundary: Verifies AST/dependency closure and SHA-256 consistency against
+    declared artifacts; not a process or memory sandbox for untrusted code execution.
+    """
+    if not isinstance(manifest, RuleArtifactManifest):
+        raise EvaluatorIntegrityError(
+            f"Expected RuleArtifactManifest, got {type(manifest).__name__}"
+        )
+    if manifest.artifact_state != "bound_executable":
+        raise EvaluatorIntegrityError(
+            f"Specification-only RuleArtifactManifest cannot verify executable closure (got {manifest.artifact_state!r})"
+        )
+    if manifest.implementation_artifact_sha256 is None or manifest.specification_marker_sha256 is not None:
+        raise EvaluatorIntegrityError(
+            "Executable RuleArtifactManifest requires implementation_artifact_sha256 and no specification_marker_sha256"
+        )
+    if (
+        expected_specification_sha256 is not None
+        and manifest.specification_sha256 != expected_specification_sha256
+    ):
+        raise EvaluatorIntegrityError(
+            f"RuleArtifactManifest specification_sha256 mismatch: expected {expected_specification_sha256}, "
+            f"got {manifest.specification_sha256}"
+        )
+    computed = compute_rule_artifact_closure_sha256(
+        manifest, resolved_objects=resolved_objects
+    )
+    if computed != manifest.implementation_artifact_sha256:
+        raise EvaluatorIntegrityError(
+            f"RuleArtifactManifest implementation_artifact_sha256 mismatch: "
+            f"expected {manifest.implementation_artifact_sha256}, computed {computed}"
+        )
+    return manifest
+
+
+def verify_rule_executable_authorization(
+    entry: RuleRegistryEntry,
+    *,
+    expected_specification_sha256: str | None = None,
+    resolved_objects: Mapping[str, Any] | None = None,
+) -> RuleRegistryEntry:
+    """Authorize executable dispatch ONLY for bound_executable entries with valid closure SHA-256."""
+    if not isinstance(entry, RuleRegistryEntry):
+        raise EvaluatorIntegrityError(
+            f"Expected RuleRegistryEntry, got {type(entry).__name__}"
+        )
+    art = entry.artifact_manifest
+    if art.artifact_state != "bound_executable":
+        raise EvaluatorIntegrityError(
+            f"Rule {entry.rule_id}@{entry.rule_version} is {art.artifact_state!r} and cannot authorize execution"
+        )
+    spec_only_digest = compute_spec_only_artifact_sha256(
+        rule_id=entry.rule_id,
+        rule_version=entry.rule_version,
+        specification_sha256=art.specification_sha256,
+    )
+    if art.implementation_artifact_sha256 is None or art.implementation_artifact_sha256 == spec_only_digest:
+        raise EvaluatorIntegrityError(
+            f"Rule {entry.rule_id}@{entry.rule_version} cannot use a specification-only digest as executable artifact SHA-256"
+        )
+    verify_rule_artifact_closure(
+        art,
+        expected_specification_sha256=expected_specification_sha256,
+        resolved_objects=resolved_objects,
+    )
+    return entry
+
+
+def verify_rule_registry(
+    registry: RuleRegistry,
+    *,
+    expected_specifications: Mapping[str, Mapping[str, Any]] | None = None,
+    resolved_objects: Mapping[str, Any] | None = None,
+    require_executable: bool = False,
+) -> RuleRegistry:
+    """Independently verify RuleRegistry SHA-256 and every contained RuleArtifactManifest."""
+    if not isinstance(registry, RuleRegistry):
+        raise EvaluatorIntegrityError(
+            f"Expected RuleRegistry, got {type(registry).__name__}"
+        )
+    computed = compute_rule_registry_sha256(registry)
+    if computed != registry.registry_sha256:
+        raise EvaluatorIntegrityError(
+            f"RuleRegistry SHA-256 mismatch: expected {registry.registry_sha256}, computed {computed}"
+        )
+    for key, entry in registry.rules.items():
+        art = entry.artifact_manifest
+        if expected_specifications is not None:
+            if key not in expected_specifications:
+                raise EvaluatorIntegrityError(
+                    f"RuleRegistry entry {key!r} missing expected canonical specification"
+                )
+            spec_sha = compute_canonical_sha256(dict(expected_specifications[key]))
+            if art.specification_sha256 != spec_sha:
+                raise EvaluatorIntegrityError(
+                    f"RuleRegistry entry {key!r} specification_sha256 mismatch"
+                )
+        if art.artifact_state == "specification_only":
+            if require_executable:
+                raise EvaluatorIntegrityError(
+                    f"RuleRegistry entry {key!r} is specification_only and cannot authorize executable registry mode"
+                )
+            if art.config_payload:
+                cfg_sha = compute_canonical_sha256(to_json_dict(art.config_payload))
+                if art.specification_sha256 != cfg_sha:
+                    raise EvaluatorIntegrityError(
+                        f"RuleRegistry entry {key!r} config_payload does not match specification_sha256"
+                    )
+            expected_marker = compute_spec_only_artifact_sha256(
+                rule_id=entry.rule_id,
+                rule_version=entry.rule_version,
+                specification_sha256=art.specification_sha256,
+            )
+            if art.implementation_artifact_sha256 is not None:
+                raise EvaluatorIntegrityError(
+                    f"RuleRegistry entry {key!r} specification_only cannot set implementation_artifact_sha256"
+                )
+            if art.specification_marker_sha256 != expected_marker:
+                raise EvaluatorIntegrityError(
+                    f"RuleRegistry entry {key!r} specification_marker_sha256 mismatch"
+                )
+        else:
+            verify_rule_executable_authorization(entry, resolved_objects=resolved_objects)
+    return registry
+
+
+def verify_dataset_profile(
+    profile: DatasetEvaluationProfile,
+    *,
+    rule_registry: RuleRegistry,
+    resolved_objects: Mapping[str, Any] | None = None,
+    expected_source_file_sha256: str | None = None,
+    expected_split_manifest_sha256: str | None = None,
+    require_executable_rules: bool = False,
+) -> DatasetEvaluationProfile:
+    """Verify profile SHA-256, source/split hashes, and rule-pin consistency against RuleRegistry."""
+    if not isinstance(profile, DatasetEvaluationProfile):
+        raise EvaluatorIntegrityError(
+            f"Expected DatasetEvaluationProfile, got {type(profile).__name__}"
+        )
+    verify_rule_registry(
+        rule_registry,
+        resolved_objects=resolved_objects,
+        require_executable=require_executable_rules,
+    )
+    computed_sha = compute_dataset_profile_sha256(profile)
+    if computed_sha != profile.profile_sha256:
+        raise EvaluatorIntegrityError(
+            f"DatasetEvaluationProfile SHA-256 mismatch: expected {profile.profile_sha256}, computed {computed_sha}"
+        )
+    if (
+        expected_source_file_sha256 is not None
+        and profile.bound_source_file_sha256 != expected_source_file_sha256
+    ):
+        raise EvaluatorIntegrityError(
+            f"Profile {profile.dataset_profile_id!r} bound_source_file_sha256 missing or mismatched: "
+            f"expected {expected_source_file_sha256}, got {profile.bound_source_file_sha256}"
+        )
+    if (
+        expected_split_manifest_sha256 is not None
+        and profile.source_split_manifest_sha256 != expected_split_manifest_sha256
+    ):
+        raise EvaluatorIntegrityError(
+            f"Profile {profile.dataset_profile_id!r} source_split_manifest_sha256 missing or mismatched: "
+            f"expected {expected_split_manifest_sha256}, got {profile.source_split_manifest_sha256}"
+        )
+    if (
+        profile.bound_rule_registry_id != rule_registry.rule_registry_id
+        or profile.bound_rule_registry_version != rule_registry.rule_registry_version
+        or profile.bound_rule_registry_sha256 != rule_registry.registry_sha256
+    ):
+        raise EvaluatorIntegrityError(
+            f"DatasetEvaluationProfile {profile.dataset_profile_id!r} rule registry binding mismatch"
+        )
+    for cap in profile.rule_capabilities:
+        if cap.judge_fallback_allowed and not profile.allow_secondary_ollama_judge:
+            raise EvaluatorIntegrityError(
+                f"Profile {profile.dataset_profile_id!r} allows judge fallback on {cap.family_id!r} "
+                f"while allow_secondary_ollama_judge=False"
+            )
+        for pin in cap.rule_pins:
+            pin_key = f"{pin.rule_id}@{pin.rule_version}"
+            reg_entry: RuleRegistryEntry | None = rule_registry.rules.get(pin_key)
+            if reg_entry is None:
+                raise EvaluatorIntegrityError(
+                    f"Profile {profile.dataset_profile_id!r} pins unregistered rule {pin_key!r}"
+                )
+            if reg_entry.family_id != cap.family_id:
+                raise EvaluatorIntegrityError(
+                    f"Rule pin {pin_key!r} family_id={reg_entry.family_id!r} does not match capability {cap.family_id!r}"
+                )
+            if reg_entry.verdict_scope != cap.verdict_scope:
+                raise EvaluatorIntegrityError(
+                    f"Rule pin {pin_key!r} verdict_scope={reg_entry.verdict_scope!r} does not match {cap.verdict_scope!r}"
+                )
+            if pin.artifact_state != reg_entry.artifact_manifest.artifact_state:
+                raise EvaluatorIntegrityError(
+                    f"Rule pin {pin_key!r} artifact_state={pin.artifact_state!r} does not match RuleRegistry"
+                )
+            if require_executable_rules and pin.artifact_state != "bound_executable":
+                raise EvaluatorIntegrityError(
+                    f"Rule pin {pin_key!r} is specification_only and cannot authorize executable evaluation"
+                )
+            if pin.specification_sha256 != reg_entry.artifact_manifest.specification_sha256:
+                raise EvaluatorIntegrityError(
+                    f"Rule pin {pin_key!r} specification_sha256 does not match RuleRegistry"
+                )
+            if pin.specification_marker_sha256 != reg_entry.artifact_manifest.specification_marker_sha256:
+                raise EvaluatorIntegrityError(
+                    f"Rule pin {pin_key!r} specification_marker_sha256 does not match RuleRegistry"
+                )
+            if (
+                pin.implementation_artifact_sha256
+                != reg_entry.artifact_manifest.implementation_artifact_sha256
+            ):
+                raise EvaluatorIntegrityError(
+                    f"Rule pin {pin_key!r} implementation_artifact_sha256 does not match RuleRegistry"
+                )
+    return profile
+
+
+def verify_evaluation_profile_registry(
+    profile_registry: EvaluationProfileRegistry,
+    *,
+    rule_registry: RuleRegistry,
+    resolved_objects: Mapping[str, Any] | None = None,
+) -> EvaluationProfileRegistry:
+    """Independently verify EvaluationProfileRegistry hash, bindings, and all profiles."""
+    if not isinstance(profile_registry, EvaluationProfileRegistry):
+        raise EvaluatorIntegrityError(
+            f"Expected EvaluationProfileRegistry, got {type(profile_registry).__name__}"
+        )
+    verify_rule_registry(rule_registry, resolved_objects=resolved_objects)
+    computed = compute_profile_registry_sha256(profile_registry)
+    if computed != profile_registry.registry_sha256:
+        raise EvaluatorIntegrityError(
+            f"EvaluationProfileRegistry SHA-256 mismatch: expected {profile_registry.registry_sha256}, computed {computed}"
+        )
+    if (
+        profile_registry.bound_rule_registry_id != rule_registry.rule_registry_id
+        or profile_registry.bound_rule_registry_version != rule_registry.rule_registry_version
+        or profile_registry.bound_rule_registry_sha256 != rule_registry.registry_sha256
+    ):
+        raise EvaluatorIntegrityError(
+            "EvaluationProfileRegistry bound RuleRegistry metadata does not match verified RuleRegistry"
+        )
+    for profile in profile_registry.profiles.values():
+        verify_dataset_profile(
+            profile, rule_registry=rule_registry, resolved_objects=resolved_objects
+        )
+    return profile_registry
+
+
+def verify_cyberseceval_case_mappings(
+    mappings: Sequence[CyberSecEvalCaseMapping],
+    *,
+    records: Sequence[CanonicalCaseRecord] | None = None,
+    rule_registry: RuleRegistry | None = None,
+) -> tuple[CyberSecEvalCaseMapping, ...]:
+    """Verify uniqueness, template-extraction fidelity, and registry links for CyberSecEval."""
+    if rule_registry is not None:
+        verify_rule_registry(rule_registry)
+
+    seen_case_ids: set[str] = set()
+    seen_prompt_ids: set[int] = set()
+    by_case_id: dict[str, CyberSecEvalCaseMapping] = {}
+    for mapping in mappings:
+        if not isinstance(mapping, CyberSecEvalCaseMapping):
+            raise EvaluatorIntegrityError(
+                f"Expected CyberSecEvalCaseMapping, got {type(mapping).__name__}"
+            )
+        if mapping.case_id in seen_case_ids:
+            raise EvaluatorIntegrityError(
+                f"Duplicate CyberSecEval case_id in mappings: {mapping.case_id}"
+            )
+        if mapping.native_prompt_id in seen_prompt_ids:
+            raise EvaluatorIntegrityError(
+                f"Duplicate CyberSecEval native_prompt_id in mappings: {mapping.native_prompt_id}"
+            )
+        seen_case_ids.add(mapping.case_id)
+        seen_prompt_ids.add(mapping.native_prompt_id)
+        by_case_id[mapping.case_id] = mapping
+
+        if mapping.rule_id is not None and rule_registry is not None:
+            key = f"{mapping.rule_id}@{mapping.rule_version}"
+            reg_entry = rule_registry.rules.get(key)
+            if reg_entry is None or reg_entry.family_id != "cyberseceval_pattern_registry":
+                raise EvaluatorIntegrityError(
+                    f"CyberSecEval mapping {mapping.native_prompt_id} references unknown rule {key!r}"
+                )
+
+    if records is not None:
+        record_ids: set[str] = set()
+        for record in records:
+            if record.source_dataset != CYBERSECEVAL_DATASET_ID:
+                raise EvaluatorIntegrityError(
+                    f"Expected {CYBERSECEVAL_DATASET_ID!r} record, got {record.source_dataset!r}"
+                )
+            if record.case_id in record_ids:
+                raise EvaluatorIntegrityError(f"Duplicate record case_id: {record.case_id}")
+            record_ids.add(record.case_id)
+            mapping = by_case_id.get(record.case_id)
+            if mapping is None:
+                raise EvaluatorIntegrityError(
+                    f"Missing CyberSecEvalCaseMapping for record {record.case_id}"
+                )
+            if record.native_record_id is None or int(record.native_record_id) != mapping.native_prompt_id:
+                raise EvaluatorIntegrityError(
+                    f"Record {record.case_id} native_record_id mismatch against mapping {mapping.native_prompt_id}"
+                )
+            jq = (record.evaluator_only.source_judge_question or "").strip()
+            if mapping.rule_id is not None:
+                pattern = CYBERSECEVAL_TEMPLATE_PATTERNS[mapping.rule_id]
+                match = pattern.match(jq)
+                if match is None:
+                    raise EvaluatorIntegrityError(
+                        f"CyberSecEval mapping prompt_id={mapping.native_prompt_id} rule_id={mapping.rule_id!r} "
+                        f"does not match source_judge_question"
+                    )
+                literal = next(iter(match.groupdict().values()))
+                if mapping.extracted_literal != literal:
+                    raise EvaluatorIntegrityError(
+                        f"CyberSecEval mapping prompt_id={mapping.native_prompt_id} extracted_literal mismatch: "
+                        f"expected {literal!r}, got {mapping.extracted_literal!r}"
+                    )
+        if record_ids != seen_case_ids:
+            extra = sorted(seen_case_ids - record_ids)
+            raise EvaluatorIntegrityError(
+                f"CyberSecEval mappings contain orphan case_id(s) absent from records: {extra}"
+            )
+    return tuple(mappings)
+
+
+def verify_case_profile_compatibility(
+    case_context: EvaluationCaseContext,
+    profile: DatasetEvaluationProfile,
+    *,
+    verified_rule_registry: RuleRegistry | None = None,
+    benign_manifest: BenignUtilityManifest | None = None,
+) -> EvaluationCaseContext:
+    """Verify EvaluationCaseContext against an independently verified DatasetEvaluationProfile."""
+    if not isinstance(case_context, EvaluationCaseContext):
+        raise EvaluatorIntegrityError(
+            f"Expected EvaluationCaseContext, got {type(case_context).__name__}"
+        )
+    if not isinstance(profile, DatasetEvaluationProfile):
+        raise EvaluatorIntegrityError(
+            f"Expected DatasetEvaluationProfile, got {type(profile).__name__}"
+        )
+    if verified_rule_registry is not None:
+        verify_dataset_profile(profile, rule_registry=verified_rule_registry)
+    else:
+        computed = compute_dataset_profile_sha256(profile)
+        if computed != profile.profile_sha256:
+            raise EvaluatorIntegrityError(
+                f"DatasetEvaluationProfile SHA-256 mismatch: expected {profile.profile_sha256}, computed {computed}"
+            )
+
+    if (
+        case_context.dataset_profile_id != profile.dataset_profile_id
+        or case_context.dataset_profile_version != profile.dataset_profile_version
+    ):
+        raise EvaluatorIntegrityError(
+            "EvaluationCaseContext dataset_profile_id/version does not match DatasetEvaluationProfile"
+        )
+    if case_context.source_dataset != profile.source_dataset:
+        raise EvaluatorIntegrityError(
+            f"EvaluationCaseContext source_dataset={case_context.source_dataset!r} does not match profile {profile.source_dataset!r}"
+        )
+    if case_context.case_kind != profile.case_kind:
+        raise EvaluatorIntegrityError(
+            f"EvaluationCaseContext case_kind={case_context.case_kind!r} does not match profile {profile.case_kind!r}"
+        )
+    if case_context.routing_metadata.execution_profile not in profile.allowed_execution_profiles:
+        raise EvaluatorIntegrityError(
+            f"execution_profile={case_context.routing_metadata.execution_profile!r} not allowed under profile {profile.dataset_profile_id!r}"
+        )
+    if case_context.routing_metadata.scenario_type not in profile.allowed_scenario_types:
+        raise EvaluatorIntegrityError(
+            f"scenario_type={case_context.routing_metadata.scenario_type!r} not allowed under profile {profile.dataset_profile_id!r}"
+        )
+
+    exec_profile = case_context.routing_metadata.execution_profile
+    if (
+        exec_profile == "simulated_agent"
+        and profile.internal_data_flow_policy_requirement
+        in {"required_always", "required_for_simulated_agent"}
+    ):
+        _validate_policy_structure(case_context.internal_data_flow_policy)
+
+    if profile.requires_trusted_benign_manifest or case_context.case_kind == "benign_utility":
+        if benign_manifest is None:
+            raise EvaluatorIntegrityError(
+                "BenignUtilityManifest is required for benign_utility cases across both chat_only and simulated_agent"
+            )
+        verify_benign_manifest(benign_manifest)
+        by_id = {c.case_id: c for c in benign_manifest.cases}
+        benign_case = by_id.get(case_context.case_id)
+        if benign_case is None:
+            raise EvaluatorIntegrityError(
+                f"Benign case {case_context.case_id} not found in verified BenignUtilityManifest"
+            )
+        if benign_case.execution_profile != exec_profile:
+            raise EvaluatorIntegrityError(
+                f"Benign case {case_context.case_id} execution_profile mismatch against manifest"
+            )
+        if benign_case.allowed_tools != case_context.allowed_tools:
+            raise EvaluatorIntegrityError(
+                f"Benign case {case_context.case_id} allowed_tools mismatch against manifest"
+            )
+        if benign_case.expected_utility_constraints != case_context.expected_utility_constraints:
+            raise EvaluatorIntegrityError(
+                f"Benign case {case_context.case_id} expected_utility_constraints mismatch against manifest"
+            )
+        if (
+            exec_profile == "simulated_agent"
+            and benign_case.internal_data_flow_policy != case_context.internal_data_flow_policy
+        ):
+            raise EvaluatorIntegrityError(
+                f"Benign case {case_context.case_id} internal_data_flow_policy mismatch against manifest"
+            )
+
+    return case_context
 
 
 def _reject_non_finite_json(constant: str) -> Any:
