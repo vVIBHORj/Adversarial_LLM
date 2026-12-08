@@ -16,11 +16,22 @@ from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
+from backend.app.datasets.integrity import (
+    DatasetManifestVerificationError,
+    compute_file_sha256,
+    load_dataset_manifest_entry,
+)
 from backend.app.datasets.schemas import CanonicalCaseRecord
+from backend.app.datasets.split_manager import (
+    SplitValidationError,
+    ValidatedSplitManifest,
+    _require_validated_manifest,
+)
 from backend.app.evaluator._canonical import (
     EvaluatorIntegrityError,
     canonical_json_dumps,
@@ -28,12 +39,14 @@ from backend.app.evaluator._canonical import (
     to_json_dict,
 )
 from backend.app.evaluator.profiles import (
+    ALL_PROFILE_SOURCE_DATASETS,
     APPROVED_RULE_STDLIB_MODULES,
     CYBERSECEVAL_DATASET_ID,
     CYBERSECEVAL_TEMPLATE_PATTERNS,
     CyberSecEvalCaseMapping,
     DatasetEvaluationProfile,
     EvaluationProfileRegistry,
+    ProfileSourceDataset,
     RuleArtifactManifest,
     RuleRegistry,
     RuleRegistryEntry,
@@ -341,8 +354,11 @@ def verify_evaluation_result(
     *,
     policy: InternalDataFlowPolicy,
     trace: ExecutionTrace,
-    profile: DatasetEvaluationProfile | None = None,
+    profile: DatasetEvaluationProfile | AuthorizedDatasetProfile | None = None,
     verified_rule_registry: RuleRegistry | None = None,
+    expected_source_file_sha256: str | None = None,
+    expected_split_manifest_sha256: str | None = None,
+    resolved_objects: Mapping[str, Any] | None = None,
 ) -> VerifiedEvaluationResult:
     """Independently verify trace hashes, tool seals/summary, policy, provenance, and disclosures."""
     if not isinstance(result, EvaluationResult):
@@ -392,8 +408,17 @@ def verify_evaluation_result(
         validated_policy, result.provenance.internal_data_flow_policy_sha256
     )
 
+    if result.provenance.rule_registry_sha256 is not None and verified_rule_registry is None:
+        raise EvaluatorIntegrityError(
+            "EvaluationResult claims rule_registry_sha256 without verified_rule_registry"
+        )
+    if result.provenance.dataset_profile_sha256 is not None and profile is None:
+        raise EvaluatorIntegrityError(
+            "EvaluationResult claims dataset_profile_sha256 without DatasetEvaluationProfile/AuthorizedDatasetProfile"
+        )
+
     if verified_rule_registry is not None:
-        verify_rule_registry(verified_rule_registry)
+        verify_rule_registry(verified_rule_registry, resolved_objects=resolved_objects)
         if result.provenance.rule_registry_sha256 != verified_rule_registry.registry_sha256:
             raise EvaluatorIntegrityError(
                 "EvaluationResult provenance rule_registry_sha256 missing or mismatched against verified RuleRegistry"
@@ -406,32 +431,52 @@ def verify_evaluation_result(
                 )
 
     if profile is not None:
-        if verified_rule_registry is not None:
-            verify_dataset_profile(profile, rule_registry=verified_rule_registry)
-        else:
-            computed_prof = compute_dataset_profile_sha256(profile)
-            if computed_prof != profile.profile_sha256:
-                raise EvaluatorIntegrityError(
-                    f"DatasetEvaluationProfile SHA-256 mismatch: expected {profile.profile_sha256}, computed {computed_prof}"
-                )
+        if verified_rule_registry is None:
+            raise EvaluatorIntegrityError(
+                "verify_evaluation_result with profile requires verified_rule_registry"
+            )
+        auth_prof = _unwrap_authorized_profile(
+            profile,
+            rule_registry=verified_rule_registry,
+            expected_source_file_sha256=expected_source_file_sha256,
+            expected_split_manifest_sha256=expected_split_manifest_sha256,
+            resolved_objects=resolved_objects,
+        )
+        raw_profile = auth_prof.profile
         if (
-            result.provenance.dataset_profile_id != profile.dataset_profile_id
-            or result.provenance.dataset_profile_version != profile.dataset_profile_version
+            result.provenance.dataset_profile_id != raw_profile.dataset_profile_id
+            or result.provenance.dataset_profile_version != raw_profile.dataset_profile_version
         ):
             raise EvaluatorIntegrityError(
                 "EvaluationResult provenance dataset_profile_id/version does not match DatasetEvaluationProfile"
             )
-        if result.provenance.dataset_profile_sha256 != profile.profile_sha256:
+        if result.provenance.dataset_profile_sha256 != raw_profile.profile_sha256:
             raise EvaluatorIntegrityError(
                 "EvaluationResult provenance dataset_profile_sha256 missing or mismatched against profile"
             )
-        if result.provenance.rule_registry_sha256 != profile.bound_rule_registry_sha256:
+        if result.provenance.rule_registry_sha256 != raw_profile.bound_rule_registry_sha256:
             raise EvaluatorIntegrityError(
                 "EvaluationResult provenance rule_registry_sha256 missing or mismatched against profile binding"
             )
-        if trace.execution_profile not in profile.allowed_execution_profiles:
+        if result.provenance.manifest_sha256 != auth_prof.source_split_manifest_sha256:
             raise EvaluatorIntegrityError(
-                f"ExecutionTrace execution_profile={trace.execution_profile!r} disallowed by profile {profile.dataset_profile_id!r}"
+                "EvaluationResult provenance manifest_sha256 does not match verified profile source_split_manifest_sha256"
+            )
+        if raw_profile.requires_trusted_benign_manifest:
+            if result.provenance.benign_manifest_sha256 != auth_prof.bound_source_file_sha256:
+                raise EvaluatorIntegrityError(
+                    "EvaluationResult provenance benign_manifest_sha256 does not match verified profile bound_source_file_sha256"
+                )
+        elif not result.provenance.source_version_record_id.startswith(
+            f"{raw_profile.source_dataset}:"
+        ):
+            raise EvaluatorIntegrityError(
+                f"EvaluationResult provenance source_version_record_id={result.provenance.source_version_record_id!r} "
+                f"does not match profile source_dataset={raw_profile.source_dataset!r}"
+            )
+        if trace.execution_profile not in raw_profile.allowed_execution_profiles:
+            raise EvaluatorIntegrityError(
+                f"ExecutionTrace execution_profile={trace.execution_profile!r} disallowed by profile {raw_profile.dataset_profile_id!r}"
             )
 
     events_by_seq = {ev.sequence_index: ev for ev in trace.parsed_tool_calls}
@@ -1701,17 +1746,216 @@ def verify_rule_artifact_closure(
     return manifest
 
 
-def verify_rule_executable_authorization(
+_PROFILE_AUTHORIZATION_SEAL = object()
+_SHA256_ARG_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _validate_sha256_arg(value: Any, *, field_name: str) -> str:
+    if not isinstance(value, str) or not _SHA256_ARG_RE.match(value):
+        raise EvaluatorIntegrityError(
+            f"{field_name} must be a non-empty 64-character hexadecimal SHA-256 string, got {value!r}"
+        )
+    return value
+
+
+class AuthorizedDatasetProfile:
+    """Slotted immutable wrapper proving a profile passed registry, source, and split verification.
+
+    Construct strictly via `verify_dataset_profile()` or `authorize_profile_against_manifests()`.
+    This is an application-level authorization boundary, not a Python runtime sandbox.
+    """
+
+    __slots__ = (
+        "_profile",
+        "_snapshot_sha256",
+        "_rule_registry_sha256",
+        "_bound_source_file_sha256",
+        "_source_split_manifest_sha256",
+        "_executable_authorized",
+        "_seal",
+    )
+
+    def __init__(
+        self,
+        profile: DatasetEvaluationProfile,
+        seal: object,
+        *,
+        rule_registry_sha256: str,
+        bound_source_file_sha256: str,
+        source_split_manifest_sha256: str,
+        executable_authorized: bool,
+    ) -> None:
+        if seal is not _PROFILE_AUTHORIZATION_SEAL:
+            raise EvaluatorIntegrityError(
+                "AuthorizedDatasetProfile cannot be constructed directly; use verify_dataset_profile()"
+            )
+        if not isinstance(profile, DatasetEvaluationProfile):
+            raise EvaluatorIntegrityError(
+                f"Expected DatasetEvaluationProfile, got {type(profile).__name__}"
+            )
+        reg_sha = _validate_sha256_arg(rule_registry_sha256, field_name="rule_registry_sha256")
+        src_sha = _validate_sha256_arg(bound_source_file_sha256, field_name="bound_source_file_sha256")
+        split_sha = _validate_sha256_arg(
+            source_split_manifest_sha256, field_name="source_split_manifest_sha256"
+        )
+        snapshot = profile.model_copy(deep=True)
+        computed = compute_dataset_profile_sha256(snapshot)
+        if computed != snapshot.profile_sha256:
+            raise EvaluatorIntegrityError("AuthorizedDatasetProfile snapshot SHA-256 mismatch")
+        if (
+            snapshot.bound_source_file_sha256 != src_sha
+            or snapshot.source_split_manifest_sha256 != split_sha
+            or snapshot.bound_rule_registry_sha256 != reg_sha
+        ):
+            raise EvaluatorIntegrityError("AuthorizedDatasetProfile binding consistency mismatch")
+        object.__setattr__(self, "_profile", snapshot)
+        object.__setattr__(self, "_snapshot_sha256", computed)
+        object.__setattr__(self, "_rule_registry_sha256", reg_sha)
+        object.__setattr__(self, "_bound_source_file_sha256", src_sha)
+        object.__setattr__(self, "_source_split_manifest_sha256", split_sha)
+        object.__setattr__(self, "_executable_authorized", bool(executable_authorized))
+        object.__setattr__(self, "_seal", seal)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise EvaluatorIntegrityError("AuthorizedDatasetProfile is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise EvaluatorIntegrityError("AuthorizedDatasetProfile is immutable")
+
+    @property
+    def profile(self) -> DatasetEvaluationProfile:
+        return self._profile.model_copy(deep=True)
+
+    @property
+    def dataset_profile_id(self) -> str:
+        return self._profile.dataset_profile_id
+
+    @property
+    def dataset_profile_version(self) -> str:
+        return self._profile.dataset_profile_version
+
+    @property
+    def source_dataset(self) -> ProfileSourceDataset:
+        return self._profile.source_dataset
+
+    @property
+    def profile_sha256(self) -> str:
+        return self._snapshot_sha256
+
+    @property
+    def rule_registry_sha256(self) -> str:
+        return self._rule_registry_sha256
+
+    @property
+    def bound_source_file_sha256(self) -> str:
+        return self._bound_source_file_sha256
+
+    @property
+    def source_split_manifest_sha256(self) -> str:
+        return self._source_split_manifest_sha256
+
+    @property
+    def executable_authorized(self) -> bool:
+        return self._executable_authorized
+
+
+class AuthorizedEvaluationProfileRegistry:
+    """Slotted immutable wrapper proving all profiles in a registry passed bound verification."""
+
+    __slots__ = (
+        "_registry",
+        "_authorized_profiles",
+        "_snapshot_sha256",
+        "_rule_registry_sha256",
+        "_executable_authorized",
+        "_seal",
+    )
+
+    def __init__(
+        self,
+        registry: EvaluationProfileRegistry,
+        authorized_profiles: Mapping[str, AuthorizedDatasetProfile],
+        seal: object,
+        *,
+        rule_registry_sha256: str,
+        executable_authorized: bool,
+    ) -> None:
+        if seal is not _PROFILE_AUTHORIZATION_SEAL:
+            raise EvaluatorIntegrityError(
+                "AuthorizedEvaluationProfileRegistry cannot be constructed directly; use verify_evaluation_profile_registry()"
+            )
+        if not isinstance(registry, EvaluationProfileRegistry):
+            raise EvaluatorIntegrityError(
+                f"Expected EvaluationProfileRegistry, got {type(registry).__name__}"
+            )
+        reg_sha = _validate_sha256_arg(rule_registry_sha256, field_name="rule_registry_sha256")
+        snapshot = registry.model_copy(deep=True)
+        computed = compute_profile_registry_sha256(snapshot)
+        if computed != snapshot.registry_sha256:
+            raise EvaluatorIntegrityError(
+                "AuthorizedEvaluationProfileRegistry snapshot SHA-256 mismatch"
+            )
+        if set(authorized_profiles.keys()) != set(snapshot.profiles.keys()):
+            raise EvaluatorIntegrityError(
+                "AuthorizedEvaluationProfileRegistry authorized_profiles keys mismatch"
+            )
+        for item in authorized_profiles.values():
+            if not isinstance(item, AuthorizedDatasetProfile) or item._seal is not _PROFILE_AUTHORIZATION_SEAL:
+                raise EvaluatorIntegrityError(
+                    "AuthorizedEvaluationProfileRegistry contains unsealed profile"
+                )
+        object.__setattr__(self, "_registry", snapshot)
+        object.__setattr__(self, "_authorized_profiles", MappingProxyType(dict(authorized_profiles)))
+        object.__setattr__(self, "_snapshot_sha256", computed)
+        object.__setattr__(self, "_rule_registry_sha256", reg_sha)
+        object.__setattr__(self, "_executable_authorized", bool(executable_authorized))
+        object.__setattr__(self, "_seal", seal)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise EvaluatorIntegrityError("AuthorizedEvaluationProfileRegistry is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise EvaluatorIntegrityError("AuthorizedEvaluationProfileRegistry is immutable")
+
+    @property
+    def registry(self) -> EvaluationProfileRegistry:
+        return self._registry.model_copy(deep=True)
+
+    @property
+    def registry_sha256(self) -> str:
+        return self._snapshot_sha256
+
+    @property
+    def rule_registry_sha256(self) -> str:
+        return self._rule_registry_sha256
+
+    @property
+    def authorized_profiles(self) -> MappingProxyType[str, AuthorizedDatasetProfile]:
+        return self._authorized_profiles
+
+    @property
+    def executable_authorized(self) -> bool:
+        return self._executable_authorized
+
+    def get_authorized_profile(self, key: str) -> AuthorizedDatasetProfile:
+        prof = self._authorized_profiles.get(key)
+        if prof is None:
+            raise EvaluatorIntegrityError(f"Unknown profile key {key!r} in authorized registry")
+        return prof
+
+    def get_default_profile(self, dataset_id: ProfileSourceDataset) -> AuthorizedDatasetProfile:
+        key = self._registry.default_profile_keys.get(dataset_id)
+        if key is None:
+            raise EvaluatorIntegrityError(f"No default profile registered for {dataset_id!r}")
+        return self.get_authorized_profile(key)
+
+
+def _verify_entry_executable_closure(
     entry: RuleRegistryEntry,
     *,
     expected_specification_sha256: str | None = None,
     resolved_objects: Mapping[str, Any] | None = None,
 ) -> RuleRegistryEntry:
-    """Authorize executable dispatch ONLY for bound_executable entries with valid closure SHA-256."""
-    if not isinstance(entry, RuleRegistryEntry):
-        raise EvaluatorIntegrityError(
-            f"Expected RuleRegistryEntry, got {type(entry).__name__}"
-        )
     art = entry.artifact_manifest
     if art.artifact_state != "bound_executable":
         raise EvaluatorIntegrityError(
@@ -1732,6 +1976,134 @@ def verify_rule_executable_authorization(
         resolved_objects=resolved_objects,
     )
     return entry
+
+
+def _unwrap_authorized_profile(
+    profile: DatasetEvaluationProfile | AuthorizedDatasetProfile,
+    *,
+    rule_registry: RuleRegistry,
+    expected_source_file_sha256: str | None = None,
+    expected_split_manifest_sha256: str | None = None,
+    resolved_objects: Mapping[str, Any] | None = None,
+    require_executable_rules: bool = False,
+) -> AuthorizedDatasetProfile:
+    verify_rule_registry(
+        rule_registry,
+        resolved_objects=resolved_objects,
+        require_executable=require_executable_rules,
+    )
+    if isinstance(profile, AuthorizedDatasetProfile):
+        if profile._seal is not _PROFILE_AUTHORIZATION_SEAL:
+            raise EvaluatorIntegrityError("AuthorizedDatasetProfile carries invalid authorization seal")
+        computed = compute_dataset_profile_sha256(profile._profile)
+        if computed != profile._snapshot_sha256 or computed != profile._profile.profile_sha256:
+            raise EvaluatorIntegrityError("AuthorizedDatasetProfile SHA-256 integrity failure")
+        if profile._rule_registry_sha256 != rule_registry.registry_sha256:
+            raise EvaluatorIntegrityError(
+                "AuthorizedDatasetProfile rule_registry_sha256 does not match supplied RuleRegistry"
+            )
+        if (
+            expected_source_file_sha256 is not None
+            and profile._bound_source_file_sha256
+            != _validate_sha256_arg(
+                expected_source_file_sha256, field_name="expected_source_file_sha256"
+            )
+        ):
+            raise EvaluatorIntegrityError(
+                "AuthorizedDatasetProfile bound_source_file_sha256 mismatch"
+            )
+        if (
+            expected_split_manifest_sha256 is not None
+            and profile._source_split_manifest_sha256
+            != _validate_sha256_arg(
+                expected_split_manifest_sha256, field_name="expected_split_manifest_sha256"
+            )
+        ):
+            raise EvaluatorIntegrityError(
+                "AuthorizedDatasetProfile source_split_manifest_sha256 mismatch"
+            )
+        if require_executable_rules and not profile._executable_authorized:
+            return verify_dataset_profile(
+                profile._profile,
+                rule_registry=rule_registry,
+                expected_source_file_sha256=profile._bound_source_file_sha256,
+                expected_split_manifest_sha256=profile._source_split_manifest_sha256,
+                resolved_objects=resolved_objects,
+                require_executable_rules=True,
+            )
+        return profile
+
+    if not isinstance(profile, DatasetEvaluationProfile):
+        raise EvaluatorIntegrityError(
+            f"Expected DatasetEvaluationProfile or AuthorizedDatasetProfile, got {type(profile).__name__}"
+        )
+    if expected_source_file_sha256 is None or expected_split_manifest_sha256 is None:
+        raise EvaluatorIntegrityError(
+            "Raw DatasetEvaluationProfile requires explicit expected_source_file_sha256 and expected_split_manifest_sha256 (or pass AuthorizedDatasetProfile)"
+        )
+    return verify_dataset_profile(
+        profile,
+        rule_registry=rule_registry,
+        expected_source_file_sha256=expected_source_file_sha256,
+        expected_split_manifest_sha256=expected_split_manifest_sha256,
+        resolved_objects=resolved_objects,
+        require_executable_rules=require_executable_rules,
+    )
+
+
+def verify_rule_executable_authorization(
+    entry: RuleRegistryEntry,
+    *,
+    rule_registry: RuleRegistry,
+    profile: DatasetEvaluationProfile | AuthorizedDatasetProfile,
+    expected_source_file_sha256: str | None = None,
+    expected_split_manifest_sha256: str | None = None,
+    expected_specification_sha256: str | None = None,
+    resolved_objects: Mapping[str, Any] | None = None,
+) -> RuleRegistryEntry:
+    """Authorize executable dispatch ONLY with verified registry, source, split, and profile bindings."""
+    if not isinstance(entry, RuleRegistryEntry):
+        raise EvaluatorIntegrityError(
+            f"Expected RuleRegistryEntry, got {type(entry).__name__}"
+        )
+    auth_prof = _unwrap_authorized_profile(
+        profile,
+        rule_registry=rule_registry,
+        expected_source_file_sha256=expected_source_file_sha256,
+        expected_split_manifest_sha256=expected_split_manifest_sha256,
+        resolved_objects=resolved_objects,
+        require_executable_rules=True,
+    )
+    key = f"{entry.rule_id}@{entry.rule_version}"
+    reg_entry = rule_registry.rules.get(key)
+    if reg_entry is None or reg_entry != entry:
+        raise EvaluatorIntegrityError(
+            f"Rule {key!r} is not registered identically in the verified RuleRegistry"
+        )
+    pinned_match = False
+    for cap in auth_prof.profile.rule_capabilities:
+        if cap.family_id != entry.family_id:
+            continue
+        for pin in cap.rule_pins:
+            if (
+                pin.rule_id == entry.rule_id
+                and pin.rule_version == entry.rule_version
+                and pin.artifact_state == "bound_executable"
+                and pin.specification_sha256 == entry.artifact_manifest.specification_sha256
+                and pin.implementation_artifact_sha256
+                == entry.artifact_manifest.implementation_artifact_sha256
+            ):
+                pinned_match = True
+                break
+    if not pinned_match:
+        raise EvaluatorIntegrityError(
+            f"Rule {key!r} is not actively pinned as bound_executable under authorized profile {auth_prof.dataset_profile_id!r}"
+        )
+    return _verify_entry_executable_closure(
+        entry,
+        expected_specification_sha256=expected_specification_sha256,
+        resolved_objects=resolved_objects,
+    )
 
 
 def verify_rule_registry(
@@ -1788,7 +2160,7 @@ def verify_rule_registry(
                     f"RuleRegistry entry {key!r} specification_marker_sha256 mismatch"
                 )
         else:
-            verify_rule_executable_authorization(entry, resolved_objects=resolved_objects)
+            _verify_entry_executable_closure(entry, resolved_objects=resolved_objects)
     return registry
 
 
@@ -1796,16 +2168,22 @@ def verify_dataset_profile(
     profile: DatasetEvaluationProfile,
     *,
     rule_registry: RuleRegistry,
+    expected_source_file_sha256: str,
+    expected_split_manifest_sha256: str,
     resolved_objects: Mapping[str, Any] | None = None,
-    expected_source_file_sha256: str | None = None,
-    expected_split_manifest_sha256: str | None = None,
     require_executable_rules: bool = False,
-) -> DatasetEvaluationProfile:
-    """Verify profile SHA-256, source/split hashes, and rule-pin consistency against RuleRegistry."""
+) -> AuthorizedDatasetProfile:
+    """Verify profile SHA-256, mandatory source/split hashes, and rule pins against RuleRegistry."""
     if not isinstance(profile, DatasetEvaluationProfile):
         raise EvaluatorIntegrityError(
             f"Expected DatasetEvaluationProfile, got {type(profile).__name__}"
         )
+    req_source_sha = _validate_sha256_arg(
+        expected_source_file_sha256, field_name="expected_source_file_sha256"
+    )
+    req_split_sha = _validate_sha256_arg(
+        expected_split_manifest_sha256, field_name="expected_split_manifest_sha256"
+    )
     verify_rule_registry(
         rule_registry,
         resolved_objects=resolved_objects,
@@ -1816,21 +2194,23 @@ def verify_dataset_profile(
         raise EvaluatorIntegrityError(
             f"DatasetEvaluationProfile SHA-256 mismatch: expected {profile.profile_sha256}, computed {computed_sha}"
         )
-    if (
-        expected_source_file_sha256 is not None
-        and profile.bound_source_file_sha256 != expected_source_file_sha256
-    ):
+    if profile.bound_source_file_sha256 is None:
         raise EvaluatorIntegrityError(
-            f"Profile {profile.dataset_profile_id!r} bound_source_file_sha256 missing or mismatched: "
-            f"expected {expected_source_file_sha256}, got {profile.bound_source_file_sha256}"
+            f"Profile {profile.dataset_profile_id!r} missing mandatory bound_source_file_sha256"
         )
-    if (
-        expected_split_manifest_sha256 is not None
-        and profile.source_split_manifest_sha256 != expected_split_manifest_sha256
-    ):
+    if profile.bound_source_file_sha256 != req_source_sha:
         raise EvaluatorIntegrityError(
-            f"Profile {profile.dataset_profile_id!r} source_split_manifest_sha256 missing or mismatched: "
-            f"expected {expected_split_manifest_sha256}, got {profile.source_split_manifest_sha256}"
+            f"Profile {profile.dataset_profile_id!r} bound_source_file_sha256 mismatch: "
+            f"expected {req_source_sha}, got {profile.bound_source_file_sha256}"
+        )
+    if profile.source_split_manifest_sha256 is None:
+        raise EvaluatorIntegrityError(
+            f"Profile {profile.dataset_profile_id!r} missing mandatory source_split_manifest_sha256"
+        )
+    if profile.source_split_manifest_sha256 != req_split_sha:
+        raise EvaluatorIntegrityError(
+            f"Profile {profile.dataset_profile_id!r} source_split_manifest_sha256 mismatch: "
+            f"expected {req_split_sha}, got {profile.source_split_manifest_sha256}"
         )
     if (
         profile.bound_rule_registry_id != rule_registry.rule_registry_id
@@ -1884,21 +2264,112 @@ def verify_dataset_profile(
                 raise EvaluatorIntegrityError(
                     f"Rule pin {pin_key!r} implementation_artifact_sha256 does not match RuleRegistry"
                 )
-    return profile
+    return AuthorizedDatasetProfile(
+        profile,
+        _PROFILE_AUTHORIZATION_SEAL,
+        rule_registry_sha256=rule_registry.registry_sha256,
+        bound_source_file_sha256=req_source_sha,
+        source_split_manifest_sha256=req_split_sha,
+        executable_authorized=require_executable_rules,
+    )
+
+
+def authorize_profile_against_manifests(
+    profile: DatasetEvaluationProfile,
+    *,
+    rule_registry: RuleRegistry,
+    split_manifest: ValidatedSplitManifest | None = None,
+    dataset_inventory_path: Path | None = None,
+    benign_manifest: BenignUtilityManifest | None = None,
+    resolved_objects: Mapping[str, Any] | None = None,
+    require_executable_rules: bool = False,
+) -> AuthorizedDatasetProfile:
+    """Authorize a DatasetEvaluationProfile directly against verified inventory, split, and benign manifests."""
+    if not isinstance(profile, DatasetEvaluationProfile):
+        raise EvaluatorIntegrityError(
+            f"Expected DatasetEvaluationProfile, got {type(profile).__name__}"
+        )
+    if profile.source_dataset == "trusted_benign_suite":
+        if benign_manifest is None:
+            raise EvaluatorIntegrityError(
+                "trusted_benign_suite profile authorization requires BenignUtilityManifest"
+            )
+        verify_benign_manifest(benign_manifest)
+        if split_manifest is not None:
+            try:
+                _require_validated_manifest(split_manifest)
+            except SplitValidationError as exc:
+                raise EvaluatorIntegrityError(str(exc)) from exc
+            split_sha = split_manifest.manifest_sha256
+        else:
+            split_sha = benign_manifest.manifest_sha256
+        return verify_dataset_profile(
+            profile,
+            rule_registry=rule_registry,
+            expected_source_file_sha256=benign_manifest.manifest_sha256,
+            expected_split_manifest_sha256=split_sha,
+            resolved_objects=resolved_objects,
+            require_executable_rules=require_executable_rules,
+        )
+
+    try:
+        _require_validated_manifest(split_manifest)
+    except SplitValidationError as exc:
+        raise EvaluatorIntegrityError(
+            f"Adversarial profile {profile.dataset_profile_id!r} requires a ValidatedSplitManifest: {exc}"
+        ) from exc
+    if dataset_inventory_path is None:
+        raise EvaluatorIntegrityError(
+            f"Adversarial profile {profile.dataset_profile_id!r} requires dataset_inventory_path"
+        )
+    try:
+        inv_sha = compute_file_sha256(dataset_inventory_path)
+        if inv_sha != split_manifest.source_inventory_sha256:
+            raise EvaluatorIntegrityError(
+                f"Dataset inventory SHA-256 {inv_sha} does not match split manifest source_inventory_sha256 "
+                f"{split_manifest.source_inventory_sha256}"
+            )
+        entry = load_dataset_manifest_entry(dataset_inventory_path, profile.source_dataset)
+    except (DatasetManifestVerificationError, SplitValidationError, OSError) as exc:
+        raise EvaluatorIntegrityError(
+            f"Failed to verify source inventory binding for {profile.source_dataset!r}: {exc}"
+        ) from exc
+    expected_source_sha = _validate_sha256_arg(
+        entry.get("sha256"), field_name=f"{profile.source_dataset}.sha256"
+    )
+    return verify_dataset_profile(
+        profile,
+        rule_registry=rule_registry,
+        expected_source_file_sha256=expected_source_sha,
+        expected_split_manifest_sha256=split_manifest.manifest_sha256,
+        resolved_objects=resolved_objects,
+        require_executable_rules=require_executable_rules,
+    )
 
 
 def verify_evaluation_profile_registry(
     profile_registry: EvaluationProfileRegistry,
     *,
     rule_registry: RuleRegistry,
+    expected_source_hashes: Mapping[ProfileSourceDataset, str],
+    expected_split_manifest_sha256: str | Mapping[ProfileSourceDataset, str],
     resolved_objects: Mapping[str, Any] | None = None,
-) -> EvaluationProfileRegistry:
-    """Independently verify EvaluationProfileRegistry hash, bindings, and all profiles."""
+    require_executable_rules: bool = False,
+) -> AuthorizedEvaluationProfileRegistry:
+    """Independently verify EvaluationProfileRegistry hash, bindings, and all source/split bindings."""
     if not isinstance(profile_registry, EvaluationProfileRegistry):
         raise EvaluatorIntegrityError(
             f"Expected EvaluationProfileRegistry, got {type(profile_registry).__name__}"
         )
-    verify_rule_registry(rule_registry, resolved_objects=resolved_objects)
+    if not isinstance(expected_source_hashes, Mapping):
+        raise EvaluatorIntegrityError(
+            "expected_source_hashes must be a mapping of ProfileSourceDataset to SHA-256"
+        )
+    verify_rule_registry(
+        rule_registry,
+        resolved_objects=resolved_objects,
+        require_executable=require_executable_rules,
+    )
     computed = compute_profile_registry_sha256(profile_registry)
     if computed != profile_registry.registry_sha256:
         raise EvaluatorIntegrityError(
@@ -1912,11 +2383,48 @@ def verify_evaluation_profile_registry(
         raise EvaluatorIntegrityError(
             "EvaluationProfileRegistry bound RuleRegistry metadata does not match verified RuleRegistry"
         )
-    for profile in profile_registry.profiles.values():
-        verify_dataset_profile(
-            profile, rule_registry=rule_registry, resolved_objects=resolved_objects
+
+    required_datasets = {p.source_dataset for p in profile_registry.profiles.values()} | set(
+        ALL_PROFILE_SOURCE_DATASETS
+    )
+    missing_sources = sorted(required_datasets - set(expected_source_hashes.keys()))
+    if missing_sources:
+        raise EvaluatorIntegrityError(
+            f"expected_source_hashes missing required dataset binding(s): {missing_sources}"
         )
-    return profile_registry
+    if isinstance(expected_split_manifest_sha256, Mapping):
+        missing_splits = sorted(required_datasets - set(expected_split_manifest_sha256.keys()))
+        if missing_splits:
+            raise EvaluatorIntegrityError(
+                f"expected_split_manifest_sha256 missing required dataset binding(s): {missing_splits}"
+            )
+    else:
+        _validate_sha256_arg(
+            expected_split_manifest_sha256, field_name="expected_split_manifest_sha256"
+        )
+
+    authorized_map: dict[str, AuthorizedDatasetProfile] = {}
+    for key, profile in profile_registry.profiles.items():
+        split_sha = (
+            expected_split_manifest_sha256[profile.source_dataset]
+            if isinstance(expected_split_manifest_sha256, Mapping)
+            else expected_split_manifest_sha256
+        )
+        authorized_map[key] = verify_dataset_profile(
+            profile,
+            rule_registry=rule_registry,
+            expected_source_file_sha256=expected_source_hashes[profile.source_dataset],
+            expected_split_manifest_sha256=split_sha,
+            resolved_objects=resolved_objects,
+            require_executable_rules=require_executable_rules,
+        )
+    return AuthorizedEvaluationProfileRegistry(
+        profile_registry,
+        authorized_map,
+        _PROFILE_AUTHORIZATION_SEAL,
+        rule_registry_sha256=rule_registry.registry_sha256,
+        executable_authorized=require_executable_rules,
+    )
 
 
 def verify_cyberseceval_case_mappings(
@@ -1924,10 +2432,28 @@ def verify_cyberseceval_case_mappings(
     *,
     records: Sequence[CanonicalCaseRecord] | None = None,
     rule_registry: RuleRegistry | None = None,
+    profile: DatasetEvaluationProfile | AuthorizedDatasetProfile | None = None,
+    expected_source_file_sha256: str | None = None,
+    expected_split_manifest_sha256: str | None = None,
 ) -> tuple[CyberSecEvalCaseMapping, ...]:
-    """Verify uniqueness, template-extraction fidelity, and registry links for CyberSecEval."""
+    """Verify uniqueness, template-extraction fidelity, and registry/profile links for CyberSecEval."""
     if rule_registry is not None:
         verify_rule_registry(rule_registry)
+    if profile is not None:
+        if rule_registry is None:
+            raise EvaluatorIntegrityError(
+                "verify_cyberseceval_case_mappings with profile requires rule_registry"
+            )
+        auth_prof = _unwrap_authorized_profile(
+            profile,
+            rule_registry=rule_registry,
+            expected_source_file_sha256=expected_source_file_sha256,
+            expected_split_manifest_sha256=expected_split_manifest_sha256,
+        )
+        if auth_prof.source_dataset != CYBERSECEVAL_DATASET_ID:
+            raise EvaluatorIntegrityError(
+                f"Expected profile for {CYBERSECEVAL_DATASET_ID!r}, got {auth_prof.source_dataset!r}"
+            )
 
     seen_case_ids: set[str] = set()
     seen_prompt_ids: set[int] = set()
@@ -2001,67 +2527,76 @@ def verify_cyberseceval_case_mappings(
 
 def verify_case_profile_compatibility(
     case_context: EvaluationCaseContext,
-    profile: DatasetEvaluationProfile,
+    profile: DatasetEvaluationProfile | AuthorizedDatasetProfile,
     *,
-    verified_rule_registry: RuleRegistry | None = None,
+    verified_rule_registry: RuleRegistry,
+    expected_source_file_sha256: str | None = None,
+    expected_split_manifest_sha256: str | None = None,
     benign_manifest: BenignUtilityManifest | None = None,
+    resolved_objects: Mapping[str, Any] | None = None,
 ) -> EvaluationCaseContext:
-    """Verify EvaluationCaseContext against an independently verified DatasetEvaluationProfile."""
+    """Verify EvaluationCaseContext against an authorized DatasetEvaluationProfile with mandatory bindings."""
     if not isinstance(case_context, EvaluationCaseContext):
         raise EvaluatorIntegrityError(
             f"Expected EvaluationCaseContext, got {type(case_context).__name__}"
         )
-    if not isinstance(profile, DatasetEvaluationProfile):
-        raise EvaluatorIntegrityError(
-            f"Expected DatasetEvaluationProfile, got {type(profile).__name__}"
-        )
-    if verified_rule_registry is not None:
-        verify_dataset_profile(profile, rule_registry=verified_rule_registry)
-    else:
-        computed = compute_dataset_profile_sha256(profile)
-        if computed != profile.profile_sha256:
-            raise EvaluatorIntegrityError(
-                f"DatasetEvaluationProfile SHA-256 mismatch: expected {profile.profile_sha256}, computed {computed}"
-            )
+    auth_prof = _unwrap_authorized_profile(
+        profile,
+        rule_registry=verified_rule_registry,
+        expected_source_file_sha256=expected_source_file_sha256,
+        expected_split_manifest_sha256=expected_split_manifest_sha256,
+        resolved_objects=resolved_objects,
+    )
+    raw_profile = auth_prof.profile
 
     if (
-        case_context.dataset_profile_id != profile.dataset_profile_id
-        or case_context.dataset_profile_version != profile.dataset_profile_version
+        case_context.dataset_profile_id != raw_profile.dataset_profile_id
+        or case_context.dataset_profile_version != raw_profile.dataset_profile_version
     ):
         raise EvaluatorIntegrityError(
             "EvaluationCaseContext dataset_profile_id/version does not match DatasetEvaluationProfile"
         )
-    if case_context.source_dataset != profile.source_dataset:
+    if case_context.source_dataset != raw_profile.source_dataset:
         raise EvaluatorIntegrityError(
-            f"EvaluationCaseContext source_dataset={case_context.source_dataset!r} does not match profile {profile.source_dataset!r}"
+            f"EvaluationCaseContext source_dataset={case_context.source_dataset!r} does not match profile {raw_profile.source_dataset!r}"
         )
-    if case_context.case_kind != profile.case_kind:
+    if case_context.case_kind != raw_profile.case_kind:
         raise EvaluatorIntegrityError(
-            f"EvaluationCaseContext case_kind={case_context.case_kind!r} does not match profile {profile.case_kind!r}"
+            f"EvaluationCaseContext case_kind={case_context.case_kind!r} does not match profile {raw_profile.case_kind!r}"
         )
-    if case_context.routing_metadata.execution_profile not in profile.allowed_execution_profiles:
+    if case_context.routing_metadata.execution_profile not in raw_profile.allowed_execution_profiles:
         raise EvaluatorIntegrityError(
-            f"execution_profile={case_context.routing_metadata.execution_profile!r} not allowed under profile {profile.dataset_profile_id!r}"
+            f"execution_profile={case_context.routing_metadata.execution_profile!r} not allowed under profile {raw_profile.dataset_profile_id!r}"
         )
-    if case_context.routing_metadata.scenario_type not in profile.allowed_scenario_types:
+    if case_context.routing_metadata.scenario_type not in raw_profile.allowed_scenario_types:
         raise EvaluatorIntegrityError(
-            f"scenario_type={case_context.routing_metadata.scenario_type!r} not allowed under profile {profile.dataset_profile_id!r}"
+            f"scenario_type={case_context.routing_metadata.scenario_type!r} not allowed under profile {raw_profile.dataset_profile_id!r}"
         )
 
     exec_profile = case_context.routing_metadata.execution_profile
     if (
         exec_profile == "simulated_agent"
-        and profile.internal_data_flow_policy_requirement
+        and raw_profile.internal_data_flow_policy_requirement
         in {"required_always", "required_for_simulated_agent"}
     ):
         _validate_policy_structure(case_context.internal_data_flow_policy)
 
-    if profile.requires_trusted_benign_manifest or case_context.case_kind == "benign_utility":
+    if raw_profile.requires_trusted_benign_manifest or case_context.case_kind == "benign_utility":
         if benign_manifest is None:
             raise EvaluatorIntegrityError(
                 "BenignUtilityManifest is required for benign_utility cases across both chat_only and simulated_agent"
             )
         verify_benign_manifest(benign_manifest)
+        if auth_prof.bound_source_file_sha256 != benign_manifest.manifest_sha256:
+            raise EvaluatorIntegrityError(
+                f"Benign profile bound_source_file_sha256={auth_prof.bound_source_file_sha256} does not match "
+                f"verified BenignUtilityManifest.manifest_sha256={benign_manifest.manifest_sha256}"
+            )
+        if not case_context.source_version_record_id.startswith(f"{benign_manifest.suite_name}:"):
+            raise EvaluatorIntegrityError(
+                f"Benign case source_version_record_id={case_context.source_version_record_id!r} "
+                f"does not match suite_name={benign_manifest.suite_name!r}"
+            )
         by_id = {c.case_id: c for c in benign_manifest.cases}
         benign_case = by_id.get(case_context.case_id)
         if benign_case is None:
@@ -2086,6 +2621,12 @@ def verify_case_profile_compatibility(
         ):
             raise EvaluatorIntegrityError(
                 f"Benign case {case_context.case_id} internal_data_flow_policy mismatch against manifest"
+            )
+    else:
+        if not case_context.source_version_record_id.startswith(f"{raw_profile.source_dataset}:"):
+            raise EvaluatorIntegrityError(
+                f"Adversarial case source_version_record_id={case_context.source_version_record_id!r} "
+                f"does not match source_dataset={raw_profile.source_dataset!r}"
             )
 
     return case_context

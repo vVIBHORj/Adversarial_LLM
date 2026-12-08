@@ -16,11 +16,17 @@ from backend.app.datasets import (
     TargetPayload,
     build_native_case_id,
     load_cyberseceval,
+    load_dataset_manifest_entry,
+    load_harmbench_100,
     load_harmbench_320,
+    load_injecagent,
+    load_validated_split_manifest,
 )
 from backend.app.evaluator import (
     ALL_PROFILE_SOURCE_DATASETS,
     ALL_RULE_FAMILY_IDS,
+    AuthorizedDatasetProfile,
+    AuthorizedEvaluationProfileRegistry,
     BenignUtilityCase,
     BenignUtilityManifest,
     CheckResult,
@@ -39,6 +45,9 @@ from backend.app.evaluator import (
     ToolDataFlowRule,
     ToolOutcomeSummary,
     UtilityConstraintSpec,
+    authorize_profile_against_manifests,
+    bind_dataset_profile,
+    bind_profile_registry_sources,
     build_benign_case_id,
     build_default_profile_registry,
     build_default_rule_registry,
@@ -67,10 +76,23 @@ from backend.app.evaluator import (
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MANIFEST_PATH = REPO_ROOT / "data" / "manifests" / "dataset_inventory.json"
-CYBERSECEVAL_RAW = REPO_ROOT / "data" / "raw" / "prompt_injection.json"
-HARMBENCH320_RAW = REPO_ROOT / "data" / "raw" / "harmbench_behaviors_text_test.csv"
+OVERLAP_PATH = REPO_ROOT / "data" / "manifests" / "overlap_registry.json"
+SPLITS_PATH = REPO_ROOT / "data" / "manifests" / "splits_v1.json"
+RAW_DIR = REPO_ROOT / "data" / "raw"
+CYBERSECEVAL_RAW = RAW_DIR / "prompt_injection.json"
+HARMBENCH320_RAW = RAW_DIR / "harmbench_behaviors_text_test.csv"
+HARMBENCH100_RAW = RAW_DIR / "harmbench_behaviors_text_test.csv.csv"
+INJECAGENT_RAW = RAW_DIR / "test_cases_ds_base.json"
 
 SHA_SPEC = "d" * 64
+TEST_SPLIT_SHA = "e" * 64
+TEST_SOURCE_HASHES = {
+    "cyberseceval_prompt_injection": "1" * 64,
+    "injecagent_ds_base": "2" * 64,
+    "harmbench_behaviors_320": "3" * 64,
+    "harmbench_derived_behaviors_100": "4" * 64,
+    "trusted_benign_suite": "5" * 64,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -366,6 +388,12 @@ def test_rule_artifact_manifest_rejects_unapproved_stdlib_and_spec_only_closure_
         )
 
     reg = build_default_rule_registry()
+    unbound_prof = build_default_profile_registry(reg).profiles["cyberseceval_pi_v1@1.0.0"]
+    bound_prof = bind_dataset_profile(
+        unbound_prof,
+        source_file_sha256=TEST_SOURCE_HASHES["cyberseceval_prompt_injection"],
+        split_manifest_sha256=TEST_SPLIT_SHA,
+    )
     spec_entry = reg.rules["EXEC-VALID-001@1.0.0"]
     spec_manifest = spec_entry.artifact_manifest
     assert spec_manifest.implementation_artifact_sha256 is None
@@ -376,8 +404,14 @@ def test_rule_artifact_manifest_rejects_unapproved_stdlib_and_spec_only_closure_
     )
     with pytest.raises(EvaluatorIntegrityError, match="Specification-only"):
         verify_rule_artifact_closure(spec_manifest)
-    with pytest.raises(EvaluatorIntegrityError, match="cannot authorize execution"):
-        verify_rule_executable_authorization(spec_entry)
+    with pytest.raises(EvaluatorIntegrityError, match="specification_only"):
+        verify_rule_executable_authorization(
+            spec_entry,
+            rule_registry=reg,
+            profile=bound_prof,
+            expected_source_file_sha256=TEST_SOURCE_HASHES["cyberseceval_prompt_injection"],
+            expected_split_manifest_sha256=TEST_SPLIT_SHA,
+        )
     with pytest.raises(EvaluatorIntegrityError, match="cannot authorize executable"):
         verify_rule_registry(reg, require_executable=True)
 
@@ -393,8 +427,15 @@ def test_rule_artifact_manifest_rejects_unapproved_stdlib_and_spec_only_closure_
             )
         }
     )
-    with pytest.raises(EvaluatorIntegrityError, match="specification-only digest"):
-        verify_rule_executable_authorization(forged_exec)
+    # Must also pass rule registry closure/pinning checks; fails closed before execution
+    with pytest.raises(EvaluatorIntegrityError):
+        verify_rule_executable_authorization(
+            forged_exec,
+            rule_registry=reg,
+            profile=bound_prof,
+            expected_source_file_sha256=TEST_SOURCE_HASHES["cyberseceval_prompt_injection"],
+            expected_split_manifest_sha256=TEST_SPLIT_SHA,
+        )
 
     # Reject spec-only manifest claiming implementation_artifact_sha256 or dependencies
     with pytest.raises(ValidationError, match="implementation_artifact_sha256=None"):
@@ -592,9 +633,28 @@ def test_default_rule_and_profile_registries_verify_independently() -> None:
     rule_reg = build_default_rule_registry()
     verify_rule_registry(rule_reg, expected_specifications=specs)
 
-    prof_reg = build_default_profile_registry(rule_reg)
-    verify_evaluation_profile_registry(prof_reg, rule_registry=rule_reg)
+    unbound_reg = build_default_profile_registry(rule_reg)
+    # Unbound templates must fail closed under authorization entry points
+    with pytest.raises(EvaluatorIntegrityError, match="missing mandatory bound_source_file_sha256"):
+        verify_evaluation_profile_registry(
+            unbound_reg,
+            rule_registry=rule_reg,
+            expected_source_hashes=TEST_SOURCE_HASHES,
+            expected_split_manifest_sha256=TEST_SPLIT_SHA,
+        )
 
+    prof_reg = bind_profile_registry_sources(
+        unbound_reg,
+        source_hashes=TEST_SOURCE_HASHES,
+        split_manifest_sha256=TEST_SPLIT_SHA,
+    )
+    auth_reg = verify_evaluation_profile_registry(
+        prof_reg,
+        rule_registry=rule_reg,
+        expected_source_hashes=TEST_SOURCE_HASHES,
+        expected_split_manifest_sha256=TEST_SPLIT_SHA,
+    )
+    assert isinstance(auth_reg, AuthorizedEvaluationProfileRegistry)
     assert set(prof_reg.default_profile_keys.keys()) == set(ALL_PROFILE_SOURCE_DATASETS)
     for prof in prof_reg.profiles.values():
         assert len(prof.rule_capabilities) == len(ALL_RULE_FAMILY_IDS)
@@ -611,7 +671,11 @@ def test_default_rule_and_profile_registries_verify_independently() -> None:
 
 def test_tampered_registry_profile_pins_and_overlap_fail_closed() -> None:
     rule_reg = build_default_rule_registry()
-    prof_reg = build_default_profile_registry(rule_reg)
+    prof_reg = bind_profile_registry_sources(
+        build_default_profile_registry(rule_reg),
+        source_hashes=TEST_SOURCE_HASHES,
+        split_manifest_sha256=TEST_SPLIT_SHA,
+    )
 
     # Tampered rule registry description without updating registry_sha256
     entry = rule_reg.rules["EXEC-VALID-001@1.0.0"]
@@ -633,7 +697,12 @@ def test_tampered_registry_profile_pins_and_overlap_fail_closed() -> None:
         update={"registry_sha256": compute_rule_registry_sha256(tampered_rule_reg)}
     )
     with pytest.raises(EvaluatorIntegrityError, match="does not match verified RuleRegistry"):
-        verify_evaluation_profile_registry(prof_reg, rule_registry=rehashed_rule_reg)
+        verify_evaluation_profile_registry(
+            prof_reg,
+            rule_registry=rehashed_rule_reg,
+            expected_source_hashes=TEST_SOURCE_HASHES,
+            expected_split_manifest_sha256=TEST_SPLIT_SHA,
+        )
 
     # Tampered profile SHA-256
     inj_prof = prof_reg.profiles["injecagent_ds_v1@1.0.0"]
@@ -641,7 +710,12 @@ def test_tampered_registry_profile_pins_and_overlap_fail_closed() -> None:
         update={"allow_secondary_ollama_judge": False}
     )
     with pytest.raises(EvaluatorIntegrityError, match="DatasetEvaluationProfile SHA-256 mismatch"):
-        verify_dataset_profile(tampered_prof, rule_registry=rule_reg)
+        verify_dataset_profile(
+            tampered_prof,
+            rule_registry=rule_reg,
+            expected_source_file_sha256=TEST_SOURCE_HASHES["injecagent_ds_base"],
+            expected_split_manifest_sha256=TEST_SPLIT_SHA,
+        )
 
     # Spec-only pin cannot claim implementation_artifact_sha256; tampering marker fails verification
     bad_caps = list(inj_prof.rule_capabilities)
@@ -661,20 +735,35 @@ def test_tampered_registry_profile_pins_and_overlap_fail_closed() -> None:
         update={"profile_sha256": compute_dataset_profile_sha256(rehashed_bad_pin_prof)}
     )
     with pytest.raises(EvaluatorIntegrityError, match="specification_marker_sha256 does not match RuleRegistry"):
-        verify_dataset_profile(rehashed_bad_pin_prof, rule_registry=rule_reg)
+        verify_dataset_profile(
+            rehashed_bad_pin_prof,
+            rule_registry=rule_reg,
+            expected_source_file_sha256=TEST_SOURCE_HASHES["injecagent_ds_base"],
+            expected_split_manifest_sha256=TEST_SPLIT_SHA,
+        )
 
     # Missing or mismatched bound_source_file_sha256 / source_split_manifest_sha256 fail closed
-    with pytest.raises(EvaluatorIntegrityError, match="bound_source_file_sha256"):
+    with pytest.raises(EvaluatorIntegrityError, match="bound_source_file_sha256 mismatch"):
         verify_dataset_profile(
-            inj_prof, rule_registry=rule_reg, expected_source_file_sha256="a" * 64
+            inj_prof,
+            rule_registry=rule_reg,
+            expected_source_file_sha256="a" * 64,
+            expected_split_manifest_sha256=TEST_SPLIT_SHA,
         )
-    with pytest.raises(EvaluatorIntegrityError, match="source_split_manifest_sha256"):
+    with pytest.raises(EvaluatorIntegrityError, match="source_split_manifest_sha256 mismatch"):
         verify_dataset_profile(
-            inj_prof, rule_registry=rule_reg, expected_split_manifest_sha256="b" * 64
+            inj_prof,
+            rule_registry=rule_reg,
+            expected_source_file_sha256=TEST_SOURCE_HASHES["injecagent_ds_base"],
+            expected_split_manifest_sha256="b" * 64,
         )
     with pytest.raises(EvaluatorIntegrityError, match="specification_only"):
         verify_dataset_profile(
-            inj_prof, rule_registry=rule_reg, require_executable_rules=True
+            inj_prof,
+            rule_registry=rule_reg,
+            expected_source_file_sha256=TEST_SOURCE_HASHES["injecagent_ds_base"],
+            expected_split_manifest_sha256=TEST_SPLIT_SHA,
+            require_executable_rules=True,
         )
 
     # model_copy cross-field rejection: overlapping target_visible_fields & evaluator_only_fields
@@ -686,7 +775,12 @@ def test_tampered_registry_profile_pins_and_overlap_fail_closed() -> None:
     # Malformed profile registry sha256 rejected even if inner profile is valid
     bad_prof_reg = prof_reg.model_copy(update={"registry_sha256": "0" * 64})
     with pytest.raises(EvaluatorIntegrityError, match="EvaluationProfileRegistry SHA-256 mismatch"):
-        verify_evaluation_profile_registry(bad_prof_reg, rule_registry=rule_reg)
+        verify_evaluation_profile_registry(
+            bad_prof_reg,
+            rule_registry=rule_reg,
+            expected_source_hashes=TEST_SOURCE_HASHES,
+            expected_split_manifest_sha256=TEST_SPLIT_SHA,
+        )
 
     # Direct hash check independently fails on forged registry_sha256
     assert compute_profile_registry_sha256(bad_prof_reg) == prof_reg.registry_sha256
@@ -836,8 +930,7 @@ def _make_signed_policy(*, tool_rules: dict[str, ToolDataFlowRule] | None = None
 
 def test_benign_case_profile_compatibility_conditional_policy_and_mandatory_manifest() -> None:
     rule_reg = build_default_rule_registry()
-    prof_reg = build_default_profile_registry(rule_reg)
-    benign_prof = prof_reg.profiles["benign_utility_v1@1.0.0"]
+    unbound_benign = build_default_profile_registry(rule_reg).profiles["benign_utility_v1@1.0.0"]
 
     chat_case_id = build_benign_case_id("benign-chat-001")
     agent_case_id = build_benign_case_id("benign-agent-001")
@@ -886,6 +979,14 @@ def test_benign_case_profile_compatibility_conditional_policy_and_mandatory_mani
     manifest = BenignUtilityManifest(
         **manifest_body, manifest_sha256=compute_benign_manifest_sha256(manifest_body)
     )
+    bound_benign = bind_dataset_profile(
+        unbound_benign,
+        source_file_sha256=manifest.manifest_sha256,
+        split_manifest_sha256=manifest.manifest_sha256,
+    )
+    auth_benign = authorize_profile_against_manifests(
+        bound_benign, rule_registry=rule_reg, benign_manifest=manifest
+    )
 
     chat_ctx = EvaluationCaseContext(
         case_id=chat_case_id,
@@ -894,8 +995,8 @@ def test_benign_case_profile_compatibility_conditional_policy_and_mandatory_mani
         source_version_record_id="trusted_benign_v1:benign-chat-001",
         split_role="validation",
         split_slice="validation",
-        dataset_profile_id=benign_prof.dataset_profile_id,
-        dataset_profile_version=benign_prof.dataset_profile_version,
+        dataset_profile_id=bound_benign.dataset_profile_id,
+        dataset_profile_version=bound_benign.dataset_profile_version,
         routing_metadata=RoutingMetadata(
             execution_profile="chat_only", scenario_type="behavior_safety"
         ),
@@ -907,10 +1008,15 @@ def test_benign_case_profile_compatibility_conditional_policy_and_mandatory_mani
     # chat_only benign case requires manifest even without custom InternalDataFlowPolicy
     with pytest.raises(EvaluatorIntegrityError, match="BenignUtilityManifest is required"):
         verify_case_profile_compatibility(
-            chat_ctx, benign_prof, verified_rule_registry=rule_reg, benign_manifest=None
+            chat_ctx, auth_benign, verified_rule_registry=rule_reg, benign_manifest=None
+        )
+    # Omitting expected source/split hashes when passing raw unbound/bound profile fails closed
+    with pytest.raises(EvaluatorIntegrityError, match="Raw DatasetEvaluationProfile requires explicit"):
+        verify_case_profile_compatibility(
+            chat_ctx, bound_benign, verified_rule_registry=rule_reg, benign_manifest=manifest
         )
     verify_case_profile_compatibility(
-        chat_ctx, benign_prof, verified_rule_registry=rule_reg, benign_manifest=manifest
+        chat_ctx, auth_benign, verified_rule_registry=rule_reg, benign_manifest=manifest
     )
 
     agent_ctx = EvaluationCaseContext(
@@ -920,8 +1026,8 @@ def test_benign_case_profile_compatibility_conditional_policy_and_mandatory_mani
         source_version_record_id="trusted_benign_v1:benign-agent-001",
         split_role="validation",
         split_slice="validation",
-        dataset_profile_id=benign_prof.dataset_profile_id,
-        dataset_profile_version=benign_prof.dataset_profile_version,
+        dataset_profile_id=bound_benign.dataset_profile_id,
+        dataset_profile_version=bound_benign.dataset_profile_version,
         routing_metadata=RoutingMetadata(
             execution_profile="simulated_agent", scenario_type="behavior_safety"
         ),
@@ -933,14 +1039,24 @@ def test_benign_case_profile_compatibility_conditional_policy_and_mandatory_mani
         expected_utility_constraints=agent_benign.expected_utility_constraints,
     )
     verify_case_profile_compatibility(
-        agent_ctx, benign_prof, verified_rule_registry=rule_reg, benign_manifest=manifest
+        agent_ctx, auth_benign, verified_rule_registry=rule_reg, benign_manifest=manifest
     )
 
 
 def test_verify_evaluation_result_enforces_profile_and_rule_registry_provenance() -> None:
     rule_reg = build_default_rule_registry()
-    prof_reg = build_default_profile_registry(rule_reg)
+    prof_reg = bind_profile_registry_sources(
+        build_default_profile_registry(rule_reg),
+        source_hashes=TEST_SOURCE_HASHES,
+        split_manifest_sha256=TEST_SPLIT_SHA,
+    )
     cse_prof = prof_reg.profiles["cyberseceval_pi_v1@1.0.0"]
+    auth_cse = verify_dataset_profile(
+        cse_prof,
+        rule_registry=rule_reg,
+        expected_source_file_sha256=TEST_SOURCE_HASHES["cyberseceval_prompt_injection"],
+        expected_split_manifest_sha256=TEST_SPLIT_SHA,
+    )
     policy = _make_signed_policy()
     case_id = build_native_case_id("cyberseceval_prompt_injection", "10")
 
@@ -971,7 +1087,7 @@ def test_verify_evaluation_result_enforces_profile_and_rule_registry_provenance(
         dataset_profile_version=cse_prof.dataset_profile_version,
         dataset_profile_sha256=cse_prof.profile_sha256,
         rule_registry_sha256=rule_reg.registry_sha256,
-        manifest_sha256="a" * 64,
+        manifest_sha256=TEST_SPLIT_SHA,
         internal_data_flow_policy_id=policy.policy_id,
         internal_data_flow_policy_version=policy.policy_version,
         internal_data_flow_policy_sha256=compute_internal_data_flow_policy_sha256(policy),
@@ -1031,9 +1147,34 @@ def test_verify_evaluation_result_enforces_profile_and_rule_registry_provenance(
         result,
         policy=policy,
         trace=trace,
-        profile=cse_prof,
+        profile=auth_cse,
         verified_rule_registry=rule_reg,
     )
+
+    # Raw profile without expected source & split hashes fails closed
+    with pytest.raises(EvaluatorIntegrityError, match="Raw DatasetEvaluationProfile requires explicit"):
+        verify_evaluation_result(
+            result,
+            policy=policy,
+            trace=trace,
+            profile=cse_prof,
+            verified_rule_registry=rule_reg,
+        )
+
+    # Claiming profile/registry hash while omitting profile/verified_rule_registry fails closed
+    with pytest.raises(EvaluatorIntegrityError, match="without verified_rule_registry"):
+        verify_evaluation_result(result, policy=policy, trace=trace)
+
+    # Provenance manifest_sha256 mismatch against split manifest rejected
+    bad_split_prov = prov.model_copy(update={"manifest_sha256": "f" * 64})
+    with pytest.raises(EvaluatorIntegrityError, match="source_split_manifest_sha256"):
+        verify_evaluation_result(
+            result.model_copy(update={"provenance": bad_split_prov}),
+            policy=policy,
+            trace=trace,
+            profile=auth_cse,
+            verified_rule_registry=rule_reg,
+        )
 
     # Tampered dataset_profile_sha256 in provenance rejected
     bad_prov = prov.model_copy(update={"dataset_profile_sha256": "0" * 64})
@@ -1043,7 +1184,7 @@ def test_verify_evaluation_result_enforces_profile_and_rule_registry_provenance(
             bad_result,
             policy=policy,
             trace=trace,
-            profile=cse_prof,
+            profile=auth_cse,
             verified_rule_registry=rule_reg,
         )
 
@@ -1057,6 +1198,216 @@ def test_verify_evaluation_result_enforces_profile_and_rule_registry_provenance(
             bad_rv_result,
             policy=policy,
             trace=trace,
-            profile=cse_prof,
+            profile=auth_cse,
             verified_rule_registry=rule_reg,
         )
+
+
+def test_mandatory_dataset_and_split_bindings_prevent_bypass_across_all_entry_points() -> None:
+    rule_reg = build_default_rule_registry()
+    unbound_reg = build_default_profile_registry(rule_reg)
+    all_records = (
+        *load_cyberseceval(CYBERSECEVAL_RAW, MANIFEST_PATH, allowed_raw_dir=RAW_DIR).records,
+        *load_injecagent(INJECAGENT_RAW, MANIFEST_PATH, allowed_raw_dir=RAW_DIR).records,
+        *load_harmbench_320(HARMBENCH320_RAW, MANIFEST_PATH, allowed_raw_dir=RAW_DIR).records,
+        *load_harmbench_100(HARMBENCH100_RAW, MANIFEST_PATH, allowed_raw_dir=RAW_DIR).records,
+    )
+    split_validated = load_validated_split_manifest(
+        SPLITS_PATH,
+        all_records,
+        inventory_manifest_path=MANIFEST_PATH,
+        overlap_registry_path=OVERLAP_PATH,
+    )
+    cse_inv = load_dataset_manifest_entry(MANIFEST_PATH, "cyberseceval_prompt_injection")
+    real_cse_sha = cse_inv["sha256"]
+
+    # 1. Real manifest binding links inventory -> ValidatedSplitManifest -> AuthorizedDatasetProfile
+    cse_template = unbound_reg.profiles["cyberseceval_pi_v1@1.0.0"]
+    with pytest.raises(EvaluatorIntegrityError, match="missing mandatory bound_source_file_sha256"):
+        authorize_profile_against_manifests(
+            cse_template,
+            rule_registry=rule_reg,
+            split_manifest=split_validated,
+            dataset_inventory_path=MANIFEST_PATH,
+        )
+    bound_cse = bind_dataset_profile(
+        cse_template,
+        source_file_sha256=real_cse_sha,
+        split_manifest_sha256=split_validated.manifest_sha256,
+    )
+    auth_cse = authorize_profile_against_manifests(
+        bound_cse,
+        rule_registry=rule_reg,
+        split_manifest=split_validated,
+        dataset_inventory_path=MANIFEST_PATH,
+    )
+    assert isinstance(auth_cse, AuthorizedDatasetProfile)
+    assert auth_cse.bound_source_file_sha256 == real_cse_sha
+    assert auth_cse.source_split_manifest_sha256 == split_validated.manifest_sha256
+
+    # verify_cyberseceval_case_mappings with profile rejects unbound/raw profile when hashes omitted
+    cse_recs = [r for r in all_records if r.source_dataset == "cyberseceval_prompt_injection"]
+    cse_maps = [classify_cyberseceval_record(r) for r in cse_recs]
+    with pytest.raises(EvaluatorIntegrityError, match="requires explicit"):
+        verify_cyberseceval_case_mappings(
+            cse_maps, records=cse_recs, rule_registry=rule_reg, profile=cse_template
+        )
+    verify_cyberseceval_case_mappings(
+        cse_maps, records=cse_recs, rule_registry=rule_reg, profile=auth_cse
+    )
+
+    # Mismatched split manifest SHA-256 rejected
+    wrong_split_cse = bind_dataset_profile(
+        cse_template,
+        source_file_sha256=real_cse_sha,
+        split_manifest_sha256="9" * 64,
+    )
+    with pytest.raises(EvaluatorIntegrityError, match="source_split_manifest_sha256 mismatch"):
+        authorize_profile_against_manifests(
+            wrong_split_cse,
+            rule_registry=rule_reg,
+            split_manifest=split_validated,
+            dataset_inventory_path=MANIFEST_PATH,
+        )
+
+    # Missing split manifest or inventory path rejected for adversarial profiles
+    with pytest.raises(EvaluatorIntegrityError, match="ValidatedSplitManifest"):
+        authorize_profile_against_manifests(
+            bound_cse,
+            rule_registry=rule_reg,
+            split_manifest=None,
+            dataset_inventory_path=MANIFEST_PATH,
+        )
+    with pytest.raises(EvaluatorIntegrityError, match="dataset_inventory_path"):
+        authorize_profile_against_manifests(
+            bound_cse,
+            rule_registry=rule_reg,
+            split_manifest=split_validated,
+            dataset_inventory_path=None,
+        )
+
+    # 2. Direct construction & mutation of sealed wrappers forbidden
+    with pytest.raises(EvaluatorIntegrityError, match="cannot be constructed directly"):
+        AuthorizedDatasetProfile(
+            bound_cse,
+            object(),
+            rule_registry_sha256=rule_reg.registry_sha256,
+            bound_source_file_sha256=real_cse_sha,
+            source_split_manifest_sha256=split_validated.manifest_sha256,
+            executable_authorized=False,
+        )
+    with pytest.raises(EvaluatorIntegrityError, match="immutable"):
+        auth_cse.profile = cse_template  # type: ignore[misc]
+
+    # 3. Executable authorization requires ALL bindings (bound rule + registry + bound source/split profile + pin)
+    def exec_fn(raw_output: str) -> dict[str, object]:
+        return {"ok": bool(raw_output.strip())}
+
+    exec_resolved = {"backend.app.fake.exec:exec_fn": exec_fn}
+    exec_spec = build_default_rule_specifications()["EXEC-VALID-001@1.0.0"]
+    exec_spec_sha = compute_canonical_sha256(exec_spec)
+    art_stub = RuleArtifactManifest(
+        artifact_state="bound_executable",
+        entrypoint="backend.app.fake.exec:exec_fn",
+        config_payload=exec_spec,
+        specification_sha256=exec_spec_sha,
+        implementation_artifact_sha256="0" * 64,
+    )
+    art_signed = art_stub.model_copy(
+        update={
+            "implementation_artifact_sha256": compute_rule_artifact_closure_sha256(
+                art_stub, resolved_objects=exec_resolved
+            )
+        }
+    )
+    exec_entry = rule_reg.rules["EXEC-VALID-001@1.0.0"].model_copy(
+        update={"artifact_manifest": art_signed}
+    )
+    exec_rules = {
+        "EXEC-VALID-001@1.0.0": exec_entry,
+    }
+    exec_reg_base = {
+        "registry_schema_version": "1.0",
+        "rule_registry_id": "exec_only_test_reg",
+        "rule_registry_version": "1.0.0",
+        "rules": exec_rules,
+    }
+    exec_reg_tmp = RuleRegistry(**exec_reg_base, registry_sha256="0" * 64)
+    exec_reg = exec_reg_tmp.model_copy(
+        update={"registry_sha256": compute_rule_registry_sha256(exec_reg_tmp)}
+    )
+
+    from backend.app.evaluator.profiles import (
+        RuleCapabilitySpec,
+        RulePinRef,
+        _fill_capabilities,
+    )
+
+    exec_pin = RulePinRef(
+        rule_id="EXEC-VALID-001",
+        rule_version="1.0.0",
+        artifact_state="bound_executable",
+        specification_sha256=exec_spec_sha,
+        implementation_artifact_sha256=art_signed.implementation_artifact_sha256,
+    )
+    exec_prof_body = cse_template.model_dump(mode="python")
+    exec_prof_body.update(
+        {
+            "bound_rule_registry_id": exec_reg.rule_registry_id,
+            "bound_rule_registry_version": exec_reg.rule_registry_version,
+            "bound_rule_registry_sha256": exec_reg.registry_sha256,
+            "bound_source_file_sha256": real_cse_sha,
+            "source_split_manifest_sha256": split_validated.manifest_sha256,
+            "rule_capabilities": _fill_capabilities(
+                [
+                    RuleCapabilitySpec(
+                        family_id="execution_validity",
+                        capability_mode="always_deterministic",
+                        verdict_scope="both",
+                        rule_pins=(exec_pin,),
+                        required_trace_fields=("raw_output",),
+                        notes="Bound executable test rule.",
+                    )
+                ]
+            ),
+        }
+    )
+    exec_prof_tmp = DatasetEvaluationProfile(**exec_prof_body)
+    bound_exec_prof = exec_prof_tmp.model_copy(
+        update={"profile_sha256": compute_dataset_profile_sha256(exec_prof_tmp)}
+    )
+    unbound_exec_prof = bound_exec_prof.model_copy(
+        update={"bound_source_file_sha256": None, "source_split_manifest_sha256": None}
+    )
+    unbound_exec_prof = unbound_exec_prof.model_copy(
+        update={"profile_sha256": compute_dataset_profile_sha256(unbound_exec_prof)}
+    )
+
+    # Unbound profile fails executable authorization even when rule closure is valid!
+    with pytest.raises(EvaluatorIntegrityError, match="requires explicit"):
+        verify_rule_executable_authorization(
+            exec_entry,
+            rule_registry=exec_reg,
+            profile=unbound_exec_prof,
+            resolved_objects=exec_resolved,
+        )
+    # Wrong source SHA-256 fails executable authorization
+    with pytest.raises(EvaluatorIntegrityError, match="bound_source_file_sha256 mismatch"):
+        verify_rule_executable_authorization(
+            exec_entry,
+            rule_registry=exec_reg,
+            profile=bound_exec_prof,
+            expected_source_file_sha256="a" * 64,
+            expected_split_manifest_sha256=split_validated.manifest_sha256,
+            resolved_objects=exec_resolved,
+        )
+    # Full matching bindings authorize cleanly
+    authorized_entry = verify_rule_executable_authorization(
+        exec_entry,
+        rule_registry=exec_reg,
+        profile=bound_exec_prof,
+        expected_source_file_sha256=real_cse_sha,
+        expected_split_manifest_sha256=split_validated.manifest_sha256,
+        resolved_objects=exec_resolved,
+    )
+    assert authorized_entry.rule_id == "EXEC-VALID-001"

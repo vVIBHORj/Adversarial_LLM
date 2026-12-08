@@ -19,6 +19,12 @@ build/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.hypothesis/
+.tox/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
 
 # IDE and OS temporary files
 .vscode/
@@ -36,8 +42,15 @@ frontend/dist/
 
 # Local databases and runtime-generated data
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
 *.sqlite
+*.sqlite-wal
+*.sqlite-shm
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
 dataset/
 data/raw/
 data/manifests/
@@ -45,6 +58,10 @@ data/platform.db
 data/artifacts/
 data/normalized/
 data/generated/
+data/runs/
+data/traces/
+data/eval_cache/
+data/profiles/
 reports/
 
 # Downloaded model files

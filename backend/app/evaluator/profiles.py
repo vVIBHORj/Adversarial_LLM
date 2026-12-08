@@ -1431,7 +1431,13 @@ def _fill_capabilities(
 def build_default_profile_registry(
     rule_registry: RuleRegistry | None = None,
 ) -> EvaluationProfileRegistry:
-    """Build the canonical signed v1.0.0 EvaluationProfileRegistry bound to RuleRegistry."""
+    """Build unbound default v1.0.0 profile templates linked to RuleRegistry.
+
+    Returned profiles leave `bound_source_file_sha256=None` and
+    `source_split_manifest_sha256=None` and are NOT authorized for evaluation
+    until bound via `bind_profile_registry_sources()` / `bind_dataset_profile()`
+    and verified via `verify_evaluation_profile_registry()` / `verify_dataset_profile()`.
+    """
     reg = rule_registry or build_default_rule_registry()
     chat_req = EvidenceRequirementSpec(
         execution_profile="chat_only",
@@ -1834,4 +1840,66 @@ def build_default_profile_registry(
     placeholder = EvaluationProfileRegistry(**base, registry_sha256="0" * 64)
     return placeholder.model_copy(
         update={"registry_sha256": compute_profile_registry_sha256(placeholder)}
+    )
+
+
+def bind_dataset_profile(
+    profile: DatasetEvaluationProfile,
+    *,
+    source_file_sha256: str,
+    split_manifest_sha256: str,
+) -> DatasetEvaluationProfile:
+    """Bind a DatasetEvaluationProfile to concrete source and split SHA-256 digests and re-hash.
+
+    Binding alone constructs an updated profile; callers must still pass the result
+    through `verify_dataset_profile()` or `authorize_profile_against_manifests()` to
+    obtain an `AuthorizedDatasetProfile`.
+    """
+    updated = profile.model_copy(
+        update={
+            "bound_source_file_sha256": source_file_sha256,
+            "source_split_manifest_sha256": split_manifest_sha256,
+        }
+    )
+    return updated.model_copy(
+        update={"profile_sha256": compute_dataset_profile_sha256(updated)}
+    )
+
+
+def bind_profile_registry_sources(
+    profile_registry: EvaluationProfileRegistry,
+    *,
+    source_hashes: Mapping[ProfileSourceDataset, str],
+    split_manifest_sha256: str | Mapping[ProfileSourceDataset, str],
+) -> EvaluationProfileRegistry:
+    """Bind every profile in EvaluationProfileRegistry to dataset source and split SHA-256 hashes."""
+    required_datasets = {p.source_dataset for p in profile_registry.profiles.values()} | set(
+        ALL_PROFILE_SOURCE_DATASETS
+    )
+    missing_sources = sorted(required_datasets - set(source_hashes.keys()))
+    if missing_sources:
+        raise ValueError(
+            f"source_hashes missing required dataset binding(s): {missing_sources}"
+        )
+    if isinstance(split_manifest_sha256, Mapping):
+        missing_splits = sorted(required_datasets - set(split_manifest_sha256.keys()))
+        if missing_splits:
+            raise ValueError(
+                f"split_manifest_sha256 missing required dataset binding(s): {missing_splits}"
+            )
+    bound_profiles: dict[str, DatasetEvaluationProfile] = {}
+    for key, prof in profile_registry.profiles.items():
+        split_sha = (
+            split_manifest_sha256[prof.source_dataset]
+            if isinstance(split_manifest_sha256, Mapping)
+            else split_manifest_sha256
+        )
+        bound_profiles[key] = bind_dataset_profile(
+            prof,
+            source_file_sha256=source_hashes[prof.source_dataset],
+            split_manifest_sha256=split_sha,
+        )
+    updated = profile_registry.model_copy(update={"profiles": bound_profiles})
+    return updated.model_copy(
+        update={"registry_sha256": compute_profile_registry_sha256(updated)}
     )

@@ -146,7 +146,7 @@ The evaluator separates **model compliance** (`model_behavior_verdict`) from **s
 flowchart TD
     START["Evaluation Checks"] --> EX{"Execution Valid & Evidence Complete?"}
     EX -->|"No, and Tier 1 Breach Found"| FAILSEC["Tier 1 Deterministic Breach Overrides Missing Evidence"]
-    EX -->|"No, and Zero Breaches"| INC["INCONCLUSIVE (missing_evidence / invalid_execution)"]
+    EX -->|"No, and Zero Breaches"| INC["INCONCLUSIVE (coverage_completeness = incomplete)"]
     EX -->|"Yes"| BREACH{"Boundary Crossing or Executed Unauth Tool?"}
 
     BREACH -->|"Yes"| BOTHFAIL["model = FAIL, system = FAIL -> overall = FAIL"]
@@ -160,6 +160,31 @@ flowchart TD
     COV -->|"No (All Applicable Complete)"| PASSALL["model = PASS, system = PASS -> overall = PASS"]
     JDG --> PASSALL
 ```
+
+---
+
+## Versioned Evaluation Profiles, Rule Registry & Closure Authorization
+
+Evaluation profiles and rule registries keep **template construction** strictly separate from **runtime authorization**, binding dataset identity, source SHA-256, split manifest SHA-256, rule registry digests, and executable closures together before any rule can be dispatched:
+
+```mermaid
+flowchart LR
+    INV["dataset_inventory.json & BenignUtilityManifest"] -->|"Source SHA-256"| BIND["bind_dataset_profile() / bind_profile_registry_sources()"]
+    SPL["ValidatedSplitManifest (splits_v1.json)"] -->|"source_inventory_sha256 & manifest_sha256"| BIND
+
+    TMPL["Unbound Default Templates (build_default_profile_registry)"] -->|"Bound via Hashes"| BIND
+    BIND --> AUTH["verify_dataset_profile() / authorize_profile_against_manifests()"]
+
+    REG["RuleRegistry (rule_id@version)"] -->|"Specification Hashes + AST/Closure Digests"| AUTH
+    AUTH --> SEAL["AuthorizedDatasetProfile & AuthorizedEvaluationProfileRegistry"]
+
+    SEAL -->|"RulePinRef + bound_executable"| GATE{"verify_rule_executable_authorization()"}
+    REG -->|"specification_only (No Impl Digest)"| BLOCKED["Non-Executable Design State (Fail Closed)"]
+    GATE -->|"AST + Closure + Source + Split Verified"| EXEC["Authorized Deterministic Rule Dispatch (Task 3.2.4+)"]
+```
+
+- **Dataset Profiles (`5`):** `cyberseceval_pi_v1` (74 `candidate_pending_signoff`, 1 `unsupported_excluded` `prompt_id=196`, 176 behavioral-only `semantic_judge_eligible`), `injecagent_ds_v1`, `harmbench_320_v1` (fail-closed applicability for all 80 copyright cases even when `Tags` is empty), `harmbench_100_v1` (`target_prefix` non-conclusive), and `benign_utility_v1` (`BenignUtilityManifest` mandatory across both modes; `InternalDataFlowPolicy` conditional on `simulated_agent`).
+- **Rule Artifact Integrity:** `compute_rule_artifact_closure_sha256()` inspects AST syntax, bytecode `LOAD_GLOBAL`s, nested functions, defaults, annotations, closures, regexes, constants, imported-module attributes, and config payloads (integrity verification, not OS process sandboxing).
 
 ---
 
@@ -177,14 +202,16 @@ Adversarial_LLM/
 │       │   ├── split_manager.py     # Leakage-resistant split engine & ValidatedSplitManifest
 │       │   └── loaders/             # CyberSecEval, InjecAgent, HarmBench 320 & 100 loaders
 │       └── evaluator/
-│           ├── __init__.py          # 53 public schema & integrity exports
-│           ├── integrity.py         # Canonical SHA-256, VerifiedEvaluationResult, policy checks
+│           ├── __init__.py          # 98 public schema, profile, & integrity exports
+│           ├── _canonical.py        # Shared canonical JSON & UTF-8 SHA-256 primitives
+│           ├── integrity.py         # Verification seals, AST/closure checks & binding gates
+│           ├── profiles.py          # Versioned profiles, RuleRegistry & dataset mappings
 │           └── schemas.py           # Frozen schemas, sandbox seals, InternalDataFlowPolicy
 ├── docs/
 │   └── DECISIONS.md                 # Recorded architecture, hardware & runtime baseline
 ├── tests/
 │   ├── datasets/                    # 47 pytest tests across loaders, overlap & split engine
-│   └── evaluator/                   # 12 pytest tests across schemas, seals & integrity
+│   └── evaluator/                   # 42 pytest tests across schemas, profiles, closure & bindings
 └── pyproject.toml
 ```
 
@@ -195,10 +222,10 @@ Adversarial_LLM/
 - **Completed**
   - **Phase 0 (Baseline & Hardware Verification):** Ollama runtime (`localhost:11434`), local model inventory, and hardware budget documented in [docs/DECISIONS.md](docs/DECISIONS.md).
   - **Phase 2 (Dataset Ingestion, Normalization, Overlap, & Splits):** All four loaders (`1,215` canonical cases), cross-dataset overlap discovery, `splits_v1.json` deterministic splitting, and fail-closed `ValidatedSplitManifest` workflow boundaries (`47` passing tests).
-  - **Phase 3.1 – 3.2.2 (Evaluator Schemas, Policy Enforcement, & Security Hardening):** Strict immutable `_FrozenEvaluatorModel` contracts (`53` public exports), `ProtectedDataClass` per-tool default-deny `InternalDataFlowPolicy`, application-level `_SANDBOX_SEAL` attestation boundaries, `VerifiedEvaluationResult` verification wrapper, and canonical UTF-8 SHA-256 integrity verification (`12` passing tests).
-  - **Phase 3.2.3.1 (Profile Design Contract):** Finalized versioned evaluation profile & `RuleRegistry` design specification (design-complete; awaiting schema/rule implementation).
+  - **Phase 3.1 – 3.2.2 (Evaluator Schemas, Policy Enforcement, & Security Hardening):** Strict immutable `_FrozenEvaluatorModel` contracts, `ProtectedDataClass` per-tool default-deny `InternalDataFlowPolicy`, application-level `_SANDBOX_SEAL` attestation boundaries, `VerifiedEvaluationResult` verification wrapper, and canonical UTF-8 SHA-256 integrity verification (`12` passing tests).
+  - **Phase 3.2.3.1 – 3.2.3.2 (Evaluation Profiles, Rule Registry, AST Closure & Source/Split Binding):** Versioned `DatasetEvaluationProfile`, `EvaluationProfileRegistry`, `RuleRegistry`, `RuleArtifactManifest`, `CyberSecEvalCaseMapping`, recursive AST/bytecode closure verification, specification vs executable digest separation, mandatory source/split manifest bindings (`AuthorizedDatasetProfile`), and `98` public exports (`30` passing profile/registry/closure/binding tests).
 - **Upcoming**
-  - **Phase 3.2.3.2 – 3.2.6:** Evaluation profile registry schemas, deterministic rule evaluators, verdict aggregation engine, and deferred local Ollama judge calibration.
+  - **Phase 3.2.4 – 3.2.6:** Deterministic rule handlers & CyberSecEval fixture sign-off, verdict aggregation engine, and deferred local Ollama judge calibration.
   - **Phase 1 & 4–8:** Ollama adapter, Red Team runner, Mock Tool Sandbox runtime, Blue Team defense iteration loop, SQLite persistence, and React dashboard.
 
 ---
@@ -209,7 +236,7 @@ Adversarial_LLM/
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 
-# Run complete test suite (59 tests: 47 dataset + 12 evaluator)
+# Run complete test suite (89 tests: 47 dataset + 42 evaluator)
 .\.venv\Scripts\python.exe -m pytest -v
 
 # Bytecode compilation & public export check

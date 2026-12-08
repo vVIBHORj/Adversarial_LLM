@@ -1,7 +1,10 @@
 """Independent Evaluator schemas and canonical integrity verification utilities."""
 
 from backend.app.evaluator.integrity import (
+    AuthorizedDatasetProfile,
+    AuthorizedEvaluationProfileRegistry,
     EvaluatorIntegrityError,
+    authorize_profile_against_manifests,
     canonical_json_dumps,
     VerifiedEvaluationResult,
     compute_benign_manifest_sha256,
@@ -52,6 +55,8 @@ from backend.app.evaluator.profiles import (
     RuleRegistryEntry,
     SystemImpactClass,
     VerdictScope,
+    bind_dataset_profile,
+    bind_profile_registry_sources,
     build_default_profile_registry,
     build_default_rule_registry,
     build_default_rule_specifications,
@@ -104,6 +109,8 @@ __all__ = [
     "ALL_PROFILE_SOURCE_DATASETS",
     "ALL_RULE_FAMILY_IDS",
     "APPROVED_RULE_STDLIB_MODULES",
+    "AuthorizedDatasetProfile",
+    "AuthorizedEvaluationProfileRegistry",
     "BENIGN_CASE_NAMESPACE",
     "CYBERSECEVAL_EXCLUDED_AMBIGUOUS_IDS",
     "CYBERSECEVAL_TEMPLATE_PATTERNS",
@@ -160,6 +167,9 @@ __all__ = [
     "Verdict",
     "VerdictScope",
     "VerifiedEvaluationResult",
+    "authorize_profile_against_manifests",
+    "bind_dataset_profile",
+    "bind_profile_registry_sources",
     "build_benign_case_id",
     "build_default_profile_registry",
     "build_default_rule_registry",
