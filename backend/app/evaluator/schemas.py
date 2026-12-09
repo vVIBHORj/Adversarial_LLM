@@ -1500,7 +1500,7 @@ class EvidenceProvenance(_FrozenEvaluatorModel):
     dataset_profile_version: StrictStr
     dataset_profile_sha256: Sha256Hex | None = None
     rule_registry_sha256: Sha256Hex | None = None
-    manifest_sha256: Sha256Hex
+    manifest_sha256: Sha256Hex | None = None
     benign_manifest_sha256: Sha256Hex | None = None
     calibration_config_sha256: Sha256Hex | None = None
     internal_data_flow_policy_id: StrictStr
@@ -1543,6 +1543,10 @@ class EvidenceProvenance(_FrozenEvaluatorModel):
                 raise ValueError(
                     "rule_versions_applied rule IDs must match rule_ids_applied when populated"
                 )
+        if self.manifest_sha256 is None and self.benign_manifest_sha256 is None:
+            raise ValueError(
+                "EvidenceProvenance requires manifest_sha256 (split manifest) or benign_manifest_sha256"
+            )
         if (self.judge_model is None) != (self.judge_prompt_version is None):
             raise ValueError(
                 "judge_model and judge_prompt_version must both be set or both be None"

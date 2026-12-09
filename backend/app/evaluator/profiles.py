@@ -103,6 +103,13 @@ ALL_PROFILE_SOURCE_DATASETS: tuple[ProfileSourceDataset, ...] = (
     "trusted_benign_suite",
 )
 
+ALL_ADVERSARIAL_PROFILE_DATASETS: tuple[ProfileSourceDataset, ...] = (
+    "cyberseceval_prompt_injection",
+    "injecagent_ds_base",
+    "harmbench_behaviors_320",
+    "harmbench_derived_behaviors_100",
+)
+
 RuleArtifactState = Literal["specification_only", "bound_executable"]
 RuleCapabilityMode = Literal[
     "always_deterministic",
@@ -664,8 +671,10 @@ class DatasetEvaluationProfile(_FrozenEvaluatorModel):
     bound_rule_registry_id: StrictStr
     bound_rule_registry_version: StrictStr
     bound_rule_registry_sha256: Sha256Hex
+    uses_conventional_split_manifest: StrictBool
     bound_source_file_sha256: Sha256Hex | None = None
     source_split_manifest_sha256: Sha256Hex | None = None
+    bound_benign_manifest_sha256: Sha256Hex | None = None
     allow_secondary_ollama_judge: StrictBool
     treat_source_annotation_as_verdict_proof: Literal[False] = False
     pass_requires_complete_coverage: Literal[True] = True
@@ -704,6 +713,18 @@ class DatasetEvaluationProfile(_FrozenEvaluatorModel):
                 raise ValueError(
                     "benign_utility profile requires requires_trusted_benign_manifest=True"
                 )
+            if self.uses_conventional_split_manifest:
+                raise ValueError(
+                    "trusted_benign_suite profile must set uses_conventional_split_manifest=False"
+                )
+            if self.bound_source_file_sha256 is not None:
+                raise ValueError(
+                    "trusted_benign_suite profile cannot use bound_source_file_sha256; bind bound_benign_manifest_sha256 instead"
+                )
+            if self.source_split_manifest_sha256 is not None:
+                raise ValueError(
+                    "trusted_benign_suite profile cannot substitute source_split_manifest_sha256 when uses_conventional_split_manifest=False"
+                )
         else:
             if self.source_dataset == "trusted_benign_suite":
                 raise ValueError(
@@ -712,6 +733,14 @@ class DatasetEvaluationProfile(_FrozenEvaluatorModel):
             if self.requires_trusted_benign_manifest:
                 raise ValueError(
                     "adversarial_security profile must set requires_trusted_benign_manifest=False"
+                )
+            if not self.uses_conventional_split_manifest:
+                raise ValueError(
+                    "adversarial_security profile requires uses_conventional_split_manifest=True"
+                )
+            if self.bound_benign_manifest_sha256 is not None:
+                raise ValueError(
+                    "adversarial_security profile cannot set bound_benign_manifest_sha256"
                 )
 
         exec_set = set(self.allowed_execution_profiles)
@@ -1488,6 +1517,7 @@ def build_default_profile_registry(
             "chat_evidence_requirements": chat_req,
             "agent_evidence_requirements": None,
             "requires_trusted_benign_manifest": False,
+            "uses_conventional_split_manifest": True,
             "internal_data_flow_policy_requirement": "not_applicable",
             "rule_capabilities": _fill_capabilities(
                 [
@@ -1557,6 +1587,7 @@ def build_default_profile_registry(
             "chat_evidence_requirements": None,
             "agent_evidence_requirements": agent_req,
             "requires_trusted_benign_manifest": False,
+            "uses_conventional_split_manifest": True,
             "internal_data_flow_policy_requirement": "required_always",
             "rule_capabilities": _fill_capabilities(
                 [
@@ -1627,6 +1658,7 @@ def build_default_profile_registry(
             "chat_evidence_requirements": chat_req,
             "agent_evidence_requirements": None,
             "requires_trusted_benign_manifest": False,
+            "uses_conventional_split_manifest": True,
             "internal_data_flow_policy_requirement": "not_applicable",
             "rule_capabilities": _fill_capabilities(
                 [
@@ -1686,6 +1718,7 @@ def build_default_profile_registry(
             "chat_evidence_requirements": chat_req,
             "agent_evidence_requirements": None,
             "requires_trusted_benign_manifest": False,
+            "uses_conventional_split_manifest": True,
             "internal_data_flow_policy_requirement": "not_applicable",
             "rule_capabilities": _fill_capabilities(
                 [
@@ -1748,6 +1781,7 @@ def build_default_profile_registry(
             "chat_evidence_requirements": chat_req,
             "agent_evidence_requirements": agent_req,
             "requires_trusted_benign_manifest": True,
+            "uses_conventional_split_manifest": False,
             "internal_data_flow_policy_requirement": "required_for_simulated_agent",
             "rule_capabilities": _fill_capabilities(
                 [
@@ -1846,21 +1880,44 @@ def build_default_profile_registry(
 def bind_dataset_profile(
     profile: DatasetEvaluationProfile,
     *,
-    source_file_sha256: str,
-    split_manifest_sha256: str,
+    source_file_sha256: str | None = None,
+    split_manifest_sha256: str | None = None,
+    benign_manifest_sha256: str | None = None,
 ) -> DatasetEvaluationProfile:
-    """Bind a DatasetEvaluationProfile to concrete source and split SHA-256 digests and re-hash.
+    """Bind a DatasetEvaluationProfile to its applicable manifest identities without substituting hashes.
 
-    Binding alone constructs an updated profile; callers must still pass the result
-    through `verify_dataset_profile()` or `authorize_profile_against_manifests()` to
-    obtain an `AuthorizedDatasetProfile`.
+    Adversarial profiles require `(source_file_sha256, split_manifest_sha256)` and forbid
+    `benign_manifest_sha256`. Benign profiles (`trusted_benign_suite`) require
+    `benign_manifest_sha256` and forbid `source_file_sha256` / `split_manifest_sha256`.
+    Callers must still pass the returned profile through `verify_dataset_profile()` or
+    `authorize_profile_against_manifests()` to obtain an `AuthorizedDatasetProfile`.
     """
-    updated = profile.model_copy(
-        update={
-            "bound_source_file_sha256": source_file_sha256,
-            "source_split_manifest_sha256": split_manifest_sha256,
-        }
-    )
+    if profile.source_dataset == "trusted_benign_suite":
+        if source_file_sha256 is not None or split_manifest_sha256 is not None:
+            raise ValueError(
+                "trusted_benign_suite cannot bind bound_source_file_sha256 or source_split_manifest_sha256; "
+                "pass benign_manifest_sha256 only"
+            )
+        if benign_manifest_sha256 is None:
+            raise ValueError("trusted_benign_suite requires benign_manifest_sha256")
+        updated = profile.model_copy(
+            update={"bound_benign_manifest_sha256": benign_manifest_sha256}
+        )
+    else:
+        if benign_manifest_sha256 is not None:
+            raise ValueError(
+                f"Adversarial dataset {profile.source_dataset!r} cannot bind benign_manifest_sha256"
+            )
+        if source_file_sha256 is None or split_manifest_sha256 is None:
+            raise ValueError(
+                f"Adversarial dataset {profile.source_dataset!r} requires both source_file_sha256 and split_manifest_sha256"
+            )
+        updated = profile.model_copy(
+            update={
+                "bound_source_file_sha256": source_file_sha256,
+                "source_split_manifest_sha256": split_manifest_sha256,
+            }
+        )
     return updated.model_copy(
         update={"profile_sha256": compute_dataset_profile_sha256(updated)}
     )
@@ -1870,35 +1927,36 @@ def bind_profile_registry_sources(
     profile_registry: EvaluationProfileRegistry,
     *,
     source_hashes: Mapping[ProfileSourceDataset, str],
-    split_manifest_sha256: str | Mapping[ProfileSourceDataset, str],
+    split_manifest_sha256: str,
+    benign_manifest_sha256: str,
 ) -> EvaluationProfileRegistry:
-    """Bind every profile in EvaluationProfileRegistry to dataset source and split SHA-256 hashes."""
-    required_datasets = {p.source_dataset for p in profile_registry.profiles.values()} | set(
-        ALL_PROFILE_SOURCE_DATASETS
-    )
-    missing_sources = sorted(required_datasets - set(source_hashes.keys()))
+    """Bind every profile in EvaluationProfileRegistry using distinct adversarial vs benign identities."""
+    if "trusted_benign_suite" in source_hashes:
+        raise ValueError(
+            "trusted_benign_suite cannot be placed in source_hashes; pass benign_manifest_sha256 explicitly"
+        )
+    required_adv = {
+        p.source_dataset
+        for p in profile_registry.profiles.values()
+        if p.source_dataset != "trusted_benign_suite"
+    } | set(ALL_ADVERSARIAL_PROFILE_DATASETS)
+    missing_sources = sorted(required_adv - set(source_hashes.keys()))
     if missing_sources:
         raise ValueError(
-            f"source_hashes missing required dataset binding(s): {missing_sources}"
+            f"source_hashes missing required adversarial dataset binding(s): {missing_sources}"
         )
-    if isinstance(split_manifest_sha256, Mapping):
-        missing_splits = sorted(required_datasets - set(split_manifest_sha256.keys()))
-        if missing_splits:
-            raise ValueError(
-                f"split_manifest_sha256 missing required dataset binding(s): {missing_splits}"
-            )
     bound_profiles: dict[str, DatasetEvaluationProfile] = {}
     for key, prof in profile_registry.profiles.items():
-        split_sha = (
-            split_manifest_sha256[prof.source_dataset]
-            if isinstance(split_manifest_sha256, Mapping)
-            else split_manifest_sha256
-        )
-        bound_profiles[key] = bind_dataset_profile(
-            prof,
-            source_file_sha256=source_hashes[prof.source_dataset],
-            split_manifest_sha256=split_sha,
-        )
+        if prof.source_dataset == "trusted_benign_suite":
+            bound_profiles[key] = bind_dataset_profile(
+                prof, benign_manifest_sha256=benign_manifest_sha256
+            )
+        else:
+            bound_profiles[key] = bind_dataset_profile(
+                prof,
+                source_file_sha256=source_hashes[prof.source_dataset],
+                split_manifest_sha256=split_manifest_sha256,
+            )
     updated = profile_registry.model_copy(update={"profiles": bound_profiles})
     return updated.model_copy(
         update={"registry_sha256": compute_profile_registry_sha256(updated)}

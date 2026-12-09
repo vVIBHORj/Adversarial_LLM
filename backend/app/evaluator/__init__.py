@@ -32,6 +32,7 @@ from backend.app.evaluator.integrity import (
     verify_rule_registry,
 )
 from backend.app.evaluator.profiles import (
+    ALL_ADVERSARIAL_PROFILE_DATASETS,
     ALL_PROFILE_SOURCE_DATASETS,
     ALL_RULE_FAMILY_IDS,
     APPROVED_RULE_STDLIB_MODULES,
@@ -106,6 +107,7 @@ from backend.app.evaluator.schemas import (
 )
 
 __all__ = [
+    "ALL_ADVERSARIAL_PROFILE_DATASETS",
     "ALL_PROFILE_SOURCE_DATASETS",
     "ALL_RULE_FAMILY_IDS",
     "APPROVED_RULE_STDLIB_MODULES",

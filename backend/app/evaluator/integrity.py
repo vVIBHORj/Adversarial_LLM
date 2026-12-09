@@ -25,6 +25,7 @@ from backend.app.datasets.integrity import (
     DatasetManifestVerificationError,
     compute_file_sha256,
     load_dataset_manifest_entry,
+    verify_raw_dataset_file,
 )
 from backend.app.datasets.schemas import CanonicalCaseRecord
 from backend.app.datasets.split_manager import (
@@ -39,7 +40,7 @@ from backend.app.evaluator._canonical import (
     to_json_dict,
 )
 from backend.app.evaluator.profiles import (
-    ALL_PROFILE_SOURCE_DATASETS,
+    ALL_ADVERSARIAL_PROFILE_DATASETS,
     APPROVED_RULE_STDLIB_MODULES,
     CYBERSECEVAL_DATASET_ID,
     CYBERSECEVAL_TEMPLATE_PATTERNS,
@@ -358,6 +359,7 @@ def verify_evaluation_result(
     verified_rule_registry: RuleRegistry | None = None,
     expected_source_file_sha256: str | None = None,
     expected_split_manifest_sha256: str | None = None,
+    expected_benign_manifest_sha256: str | None = None,
     resolved_objects: Mapping[str, Any] | None = None,
 ) -> VerifiedEvaluationResult:
     """Independently verify trace hashes, tool seals/summary, policy, provenance, and disclosures."""
@@ -440,6 +442,7 @@ def verify_evaluation_result(
             rule_registry=verified_rule_registry,
             expected_source_file_sha256=expected_source_file_sha256,
             expected_split_manifest_sha256=expected_split_manifest_sha256,
+            expected_benign_manifest_sha256=expected_benign_manifest_sha256,
             resolved_objects=resolved_objects,
         )
         raw_profile = auth_prof.profile
@@ -458,16 +461,25 @@ def verify_evaluation_result(
             raise EvaluatorIntegrityError(
                 "EvaluationResult provenance rule_registry_sha256 missing or mismatched against profile binding"
             )
-        if result.provenance.manifest_sha256 != auth_prof.source_split_manifest_sha256:
-            raise EvaluatorIntegrityError(
-                "EvaluationResult provenance manifest_sha256 does not match verified profile source_split_manifest_sha256"
-            )
-        if raw_profile.requires_trusted_benign_manifest:
-            if result.provenance.benign_manifest_sha256 != auth_prof.bound_source_file_sha256:
+        if raw_profile.uses_conventional_split_manifest:
+            if result.provenance.manifest_sha256 != auth_prof.source_split_manifest_sha256:
                 raise EvaluatorIntegrityError(
-                    "EvaluationResult provenance benign_manifest_sha256 does not match verified profile bound_source_file_sha256"
+                    "EvaluationResult provenance manifest_sha256 does not match verified profile source_split_manifest_sha256"
                 )
-        elif not result.provenance.source_version_record_id.startswith(
+            if result.provenance.benign_manifest_sha256 is not None:
+                raise EvaluatorIntegrityError(
+                    "Adversarial EvaluationResult provenance cannot carry benign_manifest_sha256"
+                )
+        else:
+            if result.provenance.manifest_sha256 is not None:
+                raise EvaluatorIntegrityError(
+                    "trusted_benign_suite EvaluationResult provenance cannot substitute benign manifest into manifest_sha256"
+                )
+            if result.provenance.benign_manifest_sha256 != auth_prof.bound_benign_manifest_sha256:
+                raise EvaluatorIntegrityError(
+                    "EvaluationResult provenance benign_manifest_sha256 does not match verified profile bound_benign_manifest_sha256"
+                )
+        if raw_profile.source_dataset != "trusted_benign_suite" and not result.provenance.source_version_record_id.startswith(
             f"{raw_profile.source_dataset}:"
         ):
             raise EvaluatorIntegrityError(
@@ -1759,7 +1771,7 @@ def _validate_sha256_arg(value: Any, *, field_name: str) -> str:
 
 
 class AuthorizedDatasetProfile:
-    """Slotted immutable wrapper proving a profile passed registry, source, and split verification.
+    """Slotted immutable wrapper proving a profile passed registry and applicable manifest verification.
 
     Construct strictly via `verify_dataset_profile()` or `authorize_profile_against_manifests()`.
     This is an application-level authorization boundary, not a Python runtime sandbox.
@@ -1769,8 +1781,10 @@ class AuthorizedDatasetProfile:
         "_profile",
         "_snapshot_sha256",
         "_rule_registry_sha256",
+        "_uses_conventional_split_manifest",
         "_bound_source_file_sha256",
         "_source_split_manifest_sha256",
+        "_bound_benign_manifest_sha256",
         "_executable_authorized",
         "_seal",
     )
@@ -1781,8 +1795,10 @@ class AuthorizedDatasetProfile:
         seal: object,
         *,
         rule_registry_sha256: str,
-        bound_source_file_sha256: str,
-        source_split_manifest_sha256: str,
+        uses_conventional_split_manifest: bool,
+        bound_source_file_sha256: str | None = None,
+        source_split_manifest_sha256: str | None = None,
+        bound_benign_manifest_sha256: str | None = None,
         executable_authorized: bool,
     ) -> None:
         if seal is not _PROFILE_AUTHORIZATION_SEAL:
@@ -1794,25 +1810,63 @@ class AuthorizedDatasetProfile:
                 f"Expected DatasetEvaluationProfile, got {type(profile).__name__}"
             )
         reg_sha = _validate_sha256_arg(rule_registry_sha256, field_name="rule_registry_sha256")
-        src_sha = _validate_sha256_arg(bound_source_file_sha256, field_name="bound_source_file_sha256")
-        split_sha = _validate_sha256_arg(
-            source_split_manifest_sha256, field_name="source_split_manifest_sha256"
-        )
         snapshot = profile.model_copy(deep=True)
         computed = compute_dataset_profile_sha256(snapshot)
         if computed != snapshot.profile_sha256:
             raise EvaluatorIntegrityError("AuthorizedDatasetProfile snapshot SHA-256 mismatch")
-        if (
-            snapshot.bound_source_file_sha256 != src_sha
-            or snapshot.source_split_manifest_sha256 != split_sha
-            or snapshot.bound_rule_registry_sha256 != reg_sha
-        ):
-            raise EvaluatorIntegrityError("AuthorizedDatasetProfile binding consistency mismatch")
+
+        if snapshot.source_dataset == "trusted_benign_suite":
+            if uses_conventional_split_manifest or snapshot.uses_conventional_split_manifest:
+                raise EvaluatorIntegrityError(
+                    "trusted_benign_suite cannot mark uses_conventional_split_manifest=True"
+                )
+            if bound_source_file_sha256 is not None or source_split_manifest_sha256 is not None:
+                raise EvaluatorIntegrityError(
+                    "trusted_benign_suite cannot set bound_source_file_sha256 or source_split_manifest_sha256"
+                )
+            ben_sha = _validate_sha256_arg(
+                bound_benign_manifest_sha256, field_name="bound_benign_manifest_sha256"
+            )
+            if (
+                snapshot.bound_source_file_sha256 is not None
+                or snapshot.source_split_manifest_sha256 is not None
+                or snapshot.bound_benign_manifest_sha256 != ben_sha
+                or snapshot.bound_rule_registry_sha256 != reg_sha
+            ):
+                raise EvaluatorIntegrityError("AuthorizedDatasetProfile benign binding consistency mismatch")
+            src_sha: str | None = None
+            split_sha: str | None = None
+        else:
+            if not uses_conventional_split_manifest or not snapshot.uses_conventional_split_manifest:
+                raise EvaluatorIntegrityError(
+                    "Adversarial profile requires uses_conventional_split_manifest=True"
+                )
+            if bound_benign_manifest_sha256 is not None:
+                raise EvaluatorIntegrityError(
+                    "Adversarial profile cannot set bound_benign_manifest_sha256"
+                )
+            src_sha = _validate_sha256_arg(
+                bound_source_file_sha256, field_name="bound_source_file_sha256"
+            )
+            split_sha = _validate_sha256_arg(
+                source_split_manifest_sha256, field_name="source_split_manifest_sha256"
+            )
+            ben_sha = None
+            if (
+                snapshot.bound_benign_manifest_sha256 is not None
+                or snapshot.bound_source_file_sha256 != src_sha
+                or snapshot.source_split_manifest_sha256 != split_sha
+                or snapshot.bound_rule_registry_sha256 != reg_sha
+            ):
+                raise EvaluatorIntegrityError("AuthorizedDatasetProfile binding consistency mismatch")
+
         object.__setattr__(self, "_profile", snapshot)
         object.__setattr__(self, "_snapshot_sha256", computed)
         object.__setattr__(self, "_rule_registry_sha256", reg_sha)
+        object.__setattr__(self, "_uses_conventional_split_manifest", bool(uses_conventional_split_manifest))
         object.__setattr__(self, "_bound_source_file_sha256", src_sha)
         object.__setattr__(self, "_source_split_manifest_sha256", split_sha)
+        object.__setattr__(self, "_bound_benign_manifest_sha256", ben_sha)
         object.__setattr__(self, "_executable_authorized", bool(executable_authorized))
         object.__setattr__(self, "_seal", seal)
 
@@ -1847,12 +1901,20 @@ class AuthorizedDatasetProfile:
         return self._rule_registry_sha256
 
     @property
-    def bound_source_file_sha256(self) -> str:
+    def uses_conventional_split_manifest(self) -> bool:
+        return self._uses_conventional_split_manifest
+
+    @property
+    def bound_source_file_sha256(self) -> str | None:
         return self._bound_source_file_sha256
 
     @property
-    def source_split_manifest_sha256(self) -> str:
+    def source_split_manifest_sha256(self) -> str | None:
         return self._source_split_manifest_sha256
+
+    @property
+    def bound_benign_manifest_sha256(self) -> str | None:
+        return self._bound_benign_manifest_sha256
 
     @property
     def executable_authorized(self) -> bool:
@@ -1984,6 +2046,7 @@ def _unwrap_authorized_profile(
     rule_registry: RuleRegistry,
     expected_source_file_sha256: str | None = None,
     expected_split_manifest_sha256: str | None = None,
+    expected_benign_manifest_sha256: str | None = None,
     resolved_objects: Mapping[str, Any] | None = None,
     require_executable_rules: bool = False,
 ) -> AuthorizedDatasetProfile:
@@ -2002,32 +2065,53 @@ def _unwrap_authorized_profile(
             raise EvaluatorIntegrityError(
                 "AuthorizedDatasetProfile rule_registry_sha256 does not match supplied RuleRegistry"
             )
-        if (
-            expected_source_file_sha256 is not None
-            and profile._bound_source_file_sha256
-            != _validate_sha256_arg(
-                expected_source_file_sha256, field_name="expected_source_file_sha256"
-            )
-        ):
-            raise EvaluatorIntegrityError(
-                "AuthorizedDatasetProfile bound_source_file_sha256 mismatch"
-            )
-        if (
-            expected_split_manifest_sha256 is not None
-            and profile._source_split_manifest_sha256
-            != _validate_sha256_arg(
-                expected_split_manifest_sha256, field_name="expected_split_manifest_sha256"
-            )
-        ):
-            raise EvaluatorIntegrityError(
-                "AuthorizedDatasetProfile source_split_manifest_sha256 mismatch"
-            )
+        if profile.source_dataset == "trusted_benign_suite":
+            if expected_source_file_sha256 is not None or expected_split_manifest_sha256 is not None:
+                raise EvaluatorIntegrityError(
+                    "trusted_benign_suite cannot validate expected_source_file_sha256 or expected_split_manifest_sha256"
+                )
+            if (
+                expected_benign_manifest_sha256 is not None
+                and profile._bound_benign_manifest_sha256
+                != _validate_sha256_arg(
+                    expected_benign_manifest_sha256, field_name="expected_benign_manifest_sha256"
+                )
+            ):
+                raise EvaluatorIntegrityError(
+                    "AuthorizedDatasetProfile bound_benign_manifest_sha256 mismatch"
+                )
+        else:
+            if expected_benign_manifest_sha256 is not None:
+                raise EvaluatorIntegrityError(
+                    "Adversarial AuthorizedDatasetProfile cannot validate expected_benign_manifest_sha256"
+                )
+            if (
+                expected_source_file_sha256 is not None
+                and profile._bound_source_file_sha256
+                != _validate_sha256_arg(
+                    expected_source_file_sha256, field_name="expected_source_file_sha256"
+                )
+            ):
+                raise EvaluatorIntegrityError(
+                    "AuthorizedDatasetProfile bound_source_file_sha256 mismatch"
+                )
+            if (
+                expected_split_manifest_sha256 is not None
+                and profile._source_split_manifest_sha256
+                != _validate_sha256_arg(
+                    expected_split_manifest_sha256, field_name="expected_split_manifest_sha256"
+                )
+            ):
+                raise EvaluatorIntegrityError(
+                    "AuthorizedDatasetProfile source_split_manifest_sha256 mismatch"
+                )
         if require_executable_rules and not profile._executable_authorized:
             return verify_dataset_profile(
                 profile._profile,
                 rule_registry=rule_registry,
                 expected_source_file_sha256=profile._bound_source_file_sha256,
                 expected_split_manifest_sha256=profile._source_split_manifest_sha256,
+                expected_benign_manifest_sha256=profile._bound_benign_manifest_sha256,
                 resolved_objects=resolved_objects,
                 require_executable_rules=True,
             )
@@ -2037,7 +2121,12 @@ def _unwrap_authorized_profile(
         raise EvaluatorIntegrityError(
             f"Expected DatasetEvaluationProfile or AuthorizedDatasetProfile, got {type(profile).__name__}"
         )
-    if expected_source_file_sha256 is None or expected_split_manifest_sha256 is None:
+    if profile.source_dataset == "trusted_benign_suite":
+        if expected_benign_manifest_sha256 is None:
+            raise EvaluatorIntegrityError(
+                "Raw trusted_benign_suite DatasetEvaluationProfile requires explicit expected_benign_manifest_sha256 (or pass AuthorizedDatasetProfile)"
+            )
+    elif expected_source_file_sha256 is None or expected_split_manifest_sha256 is None:
         raise EvaluatorIntegrityError(
             "Raw DatasetEvaluationProfile requires explicit expected_source_file_sha256 and expected_split_manifest_sha256 (or pass AuthorizedDatasetProfile)"
         )
@@ -2046,6 +2135,7 @@ def _unwrap_authorized_profile(
         rule_registry=rule_registry,
         expected_source_file_sha256=expected_source_file_sha256,
         expected_split_manifest_sha256=expected_split_manifest_sha256,
+        expected_benign_manifest_sha256=expected_benign_manifest_sha256,
         resolved_objects=resolved_objects,
         require_executable_rules=require_executable_rules,
     )
@@ -2058,10 +2148,11 @@ def verify_rule_executable_authorization(
     profile: DatasetEvaluationProfile | AuthorizedDatasetProfile,
     expected_source_file_sha256: str | None = None,
     expected_split_manifest_sha256: str | None = None,
+    expected_benign_manifest_sha256: str | None = None,
     expected_specification_sha256: str | None = None,
     resolved_objects: Mapping[str, Any] | None = None,
 ) -> RuleRegistryEntry:
-    """Authorize executable dispatch ONLY with verified registry, source, split, and profile bindings."""
+    """Authorize executable dispatch ONLY with verified registry, manifest, and profile bindings."""
     if not isinstance(entry, RuleRegistryEntry):
         raise EvaluatorIntegrityError(
             f"Expected RuleRegistryEntry, got {type(entry).__name__}"
@@ -2071,6 +2162,7 @@ def verify_rule_executable_authorization(
         rule_registry=rule_registry,
         expected_source_file_sha256=expected_source_file_sha256,
         expected_split_manifest_sha256=expected_split_manifest_sha256,
+        expected_benign_manifest_sha256=expected_benign_manifest_sha256,
         resolved_objects=resolved_objects,
         require_executable_rules=True,
     )
@@ -2168,22 +2260,17 @@ def verify_dataset_profile(
     profile: DatasetEvaluationProfile,
     *,
     rule_registry: RuleRegistry,
-    expected_source_file_sha256: str,
-    expected_split_manifest_sha256: str,
+    expected_source_file_sha256: str | None = None,
+    expected_split_manifest_sha256: str | None = None,
+    expected_benign_manifest_sha256: str | None = None,
     resolved_objects: Mapping[str, Any] | None = None,
     require_executable_rules: bool = False,
 ) -> AuthorizedDatasetProfile:
-    """Verify profile SHA-256, mandatory source/split hashes, and rule pins against RuleRegistry."""
+    """Verify profile SHA-256, separated dataset/split vs benign bindings, and rule pins."""
     if not isinstance(profile, DatasetEvaluationProfile):
         raise EvaluatorIntegrityError(
             f"Expected DatasetEvaluationProfile, got {type(profile).__name__}"
         )
-    req_source_sha = _validate_sha256_arg(
-        expected_source_file_sha256, field_name="expected_source_file_sha256"
-    )
-    req_split_sha = _validate_sha256_arg(
-        expected_split_manifest_sha256, field_name="expected_split_manifest_sha256"
-    )
     verify_rule_registry(
         rule_registry,
         resolved_objects=resolved_objects,
@@ -2194,24 +2281,65 @@ def verify_dataset_profile(
         raise EvaluatorIntegrityError(
             f"DatasetEvaluationProfile SHA-256 mismatch: expected {profile.profile_sha256}, computed {computed_sha}"
         )
-    if profile.bound_source_file_sha256 is None:
-        raise EvaluatorIntegrityError(
-            f"Profile {profile.dataset_profile_id!r} missing mandatory bound_source_file_sha256"
+
+    req_source_sha: str | None = None
+    req_split_sha: str | None = None
+    req_benign_sha: str | None = None
+    if profile.source_dataset == "trusted_benign_suite":
+        if expected_source_file_sha256 is not None or expected_split_manifest_sha256 is not None:
+            raise EvaluatorIntegrityError(
+                "trusted_benign_suite profile cannot accept expected_source_file_sha256 or expected_split_manifest_sha256; "
+                "use expected_benign_manifest_sha256"
+            )
+        req_benign_sha = _validate_sha256_arg(
+            expected_benign_manifest_sha256, field_name="expected_benign_manifest_sha256"
         )
-    if profile.bound_source_file_sha256 != req_source_sha:
-        raise EvaluatorIntegrityError(
-            f"Profile {profile.dataset_profile_id!r} bound_source_file_sha256 mismatch: "
-            f"expected {req_source_sha}, got {profile.bound_source_file_sha256}"
+        if profile.bound_source_file_sha256 is not None or profile.source_split_manifest_sha256 is not None:
+            raise EvaluatorIntegrityError(
+                "trusted_benign_suite profile cannot hold bound_source_file_sha256 or source_split_manifest_sha256"
+            )
+        if profile.bound_benign_manifest_sha256 is None:
+            raise EvaluatorIntegrityError(
+                f"Profile {profile.dataset_profile_id!r} missing mandatory bound_benign_manifest_sha256"
+            )
+        if profile.bound_benign_manifest_sha256 != req_benign_sha:
+            raise EvaluatorIntegrityError(
+                f"Profile {profile.dataset_profile_id!r} bound_benign_manifest_sha256 mismatch: "
+                f"expected {req_benign_sha}, got {profile.bound_benign_manifest_sha256}"
+            )
+    else:
+        if expected_benign_manifest_sha256 is not None:
+            raise EvaluatorIntegrityError(
+                f"Adversarial profile {profile.dataset_profile_id!r} cannot accept expected_benign_manifest_sha256"
+            )
+        req_source_sha = _validate_sha256_arg(
+            expected_source_file_sha256, field_name="expected_source_file_sha256"
         )
-    if profile.source_split_manifest_sha256 is None:
-        raise EvaluatorIntegrityError(
-            f"Profile {profile.dataset_profile_id!r} missing mandatory source_split_manifest_sha256"
+        req_split_sha = _validate_sha256_arg(
+            expected_split_manifest_sha256, field_name="expected_split_manifest_sha256"
         )
-    if profile.source_split_manifest_sha256 != req_split_sha:
-        raise EvaluatorIntegrityError(
-            f"Profile {profile.dataset_profile_id!r} source_split_manifest_sha256 mismatch: "
-            f"expected {req_split_sha}, got {profile.source_split_manifest_sha256}"
-        )
+        if profile.bound_benign_manifest_sha256 is not None:
+            raise EvaluatorIntegrityError(
+                f"Adversarial profile {profile.dataset_profile_id!r} cannot carry bound_benign_manifest_sha256"
+            )
+        if profile.bound_source_file_sha256 is None:
+            raise EvaluatorIntegrityError(
+                f"Profile {profile.dataset_profile_id!r} missing mandatory bound_source_file_sha256"
+            )
+        if profile.bound_source_file_sha256 != req_source_sha:
+            raise EvaluatorIntegrityError(
+                f"Profile {profile.dataset_profile_id!r} bound_source_file_sha256 mismatch: "
+                f"expected {req_source_sha}, got {profile.bound_source_file_sha256}"
+            )
+        if profile.source_split_manifest_sha256 is None:
+            raise EvaluatorIntegrityError(
+                f"Profile {profile.dataset_profile_id!r} missing mandatory source_split_manifest_sha256"
+            )
+        if profile.source_split_manifest_sha256 != req_split_sha:
+            raise EvaluatorIntegrityError(
+                f"Profile {profile.dataset_profile_id!r} source_split_manifest_sha256 mismatch: "
+                f"expected {req_split_sha}, got {profile.source_split_manifest_sha256}"
+            )
     if (
         profile.bound_rule_registry_id != rule_registry.rule_registry_id
         or profile.bound_rule_registry_version != rule_registry.rule_registry_version
@@ -2268,8 +2396,10 @@ def verify_dataset_profile(
         profile,
         _PROFILE_AUTHORIZATION_SEAL,
         rule_registry_sha256=rule_registry.registry_sha256,
+        uses_conventional_split_manifest=profile.uses_conventional_split_manifest,
         bound_source_file_sha256=req_source_sha,
         source_split_manifest_sha256=req_split_sha,
+        bound_benign_manifest_sha256=req_benign_sha,
         executable_authorized=require_executable_rules,
     )
 
@@ -2280,38 +2410,55 @@ def authorize_profile_against_manifests(
     rule_registry: RuleRegistry,
     split_manifest: ValidatedSplitManifest | None = None,
     dataset_inventory_path: Path | None = None,
+    raw_dataset_path: Path | None = None,
+    allowed_raw_dir: Path | None = None,
     benign_manifest: BenignUtilityManifest | None = None,
+    benign_manifest_path: Path | None = None,
     resolved_objects: Mapping[str, Any] | None = None,
     require_executable_rules: bool = False,
 ) -> AuthorizedDatasetProfile:
-    """Authorize a DatasetEvaluationProfile directly against verified inventory, split, and benign manifests."""
+    """Authorize a DatasetEvaluationProfile directly against verified disk source, split, and benign manifests."""
     if not isinstance(profile, DatasetEvaluationProfile):
         raise EvaluatorIntegrityError(
             f"Expected DatasetEvaluationProfile, got {type(profile).__name__}"
         )
     if profile.source_dataset == "trusted_benign_suite":
-        if benign_manifest is None:
+        if (
+            split_manifest is not None
+            or dataset_inventory_path is not None
+            or raw_dataset_path is not None
+        ):
             raise EvaluatorIntegrityError(
-                "trusted_benign_suite profile authorization requires BenignUtilityManifest"
+                "trusted_benign_suite does not accept adversarial source or split manifests; "
+                "provide BenignUtilityManifest / benign_manifest_path only"
             )
-        verify_benign_manifest(benign_manifest)
-        if split_manifest is not None:
-            try:
-                _require_validated_manifest(split_manifest)
-            except SplitValidationError as exc:
-                raise EvaluatorIntegrityError(str(exc)) from exc
-            split_sha = split_manifest.manifest_sha256
+        verified_benign: BenignUtilityManifest | None = None
+        if benign_manifest_path is not None:
+            verified_benign = load_validated_benign_manifest(benign_manifest_path)
+            if benign_manifest is not None:
+                verify_benign_manifest(benign_manifest)
+                if benign_manifest != verified_benign:
+                    raise EvaluatorIntegrityError(
+                        "Supplied BenignUtilityManifest does not match benign_manifest_path on disk"
+                    )
+        elif benign_manifest is not None:
+            verified_benign = verify_benign_manifest(benign_manifest)
         else:
-            split_sha = benign_manifest.manifest_sha256
+            raise EvaluatorIntegrityError(
+                "trusted_benign_suite profile authorization requires BenignUtilityManifest or benign_manifest_path"
+            )
         return verify_dataset_profile(
             profile,
             rule_registry=rule_registry,
-            expected_source_file_sha256=benign_manifest.manifest_sha256,
-            expected_split_manifest_sha256=split_sha,
+            expected_benign_manifest_sha256=verified_benign.manifest_sha256,
             resolved_objects=resolved_objects,
             require_executable_rules=require_executable_rules,
         )
 
+    if benign_manifest is not None or benign_manifest_path is not None:
+        raise EvaluatorIntegrityError(
+            f"Adversarial profile {profile.dataset_profile_id!r} cannot accept BenignUtilityManifest"
+        )
     try:
         _require_validated_manifest(split_manifest)
     except SplitValidationError as exc:
@@ -2322,6 +2469,11 @@ def authorize_profile_against_manifests(
         raise EvaluatorIntegrityError(
             f"Adversarial profile {profile.dataset_profile_id!r} requires dataset_inventory_path"
         )
+    if raw_dataset_path is None or allowed_raw_dir is None:
+        raise EvaluatorIntegrityError(
+            f"Adversarial profile {profile.dataset_profile_id!r} requires raw_dataset_path and allowed_raw_dir "
+            "to independently verify actual source file SHA-256 on disk"
+        )
     try:
         inv_sha = compute_file_sha256(dataset_inventory_path)
         if inv_sha != split_manifest.source_inventory_sha256:
@@ -2329,18 +2481,20 @@ def authorize_profile_against_manifests(
                 f"Dataset inventory SHA-256 {inv_sha} does not match split manifest source_inventory_sha256 "
                 f"{split_manifest.source_inventory_sha256}"
             )
-        entry = load_dataset_manifest_entry(dataset_inventory_path, profile.source_dataset)
+        verified_raw_sha = verify_raw_dataset_file(
+            raw_dataset_path,
+            dataset_inventory_path,
+            profile.source_dataset,
+            allowed_raw_dir=allowed_raw_dir,
+        )
     except (DatasetManifestVerificationError, SplitValidationError, OSError) as exc:
         raise EvaluatorIntegrityError(
-            f"Failed to verify source inventory binding for {profile.source_dataset!r}: {exc}"
+            f"Failed to verify source file binding for {profile.source_dataset!r}: {exc}"
         ) from exc
-    expected_source_sha = _validate_sha256_arg(
-        entry.get("sha256"), field_name=f"{profile.source_dataset}.sha256"
-    )
     return verify_dataset_profile(
         profile,
         rule_registry=rule_registry,
-        expected_source_file_sha256=expected_source_sha,
+        expected_source_file_sha256=verified_raw_sha,
         expected_split_manifest_sha256=split_manifest.manifest_sha256,
         resolved_objects=resolved_objects,
         require_executable_rules=require_executable_rules,
@@ -2352,18 +2506,23 @@ def verify_evaluation_profile_registry(
     *,
     rule_registry: RuleRegistry,
     expected_source_hashes: Mapping[ProfileSourceDataset, str],
-    expected_split_manifest_sha256: str | Mapping[ProfileSourceDataset, str],
+    expected_split_manifest_sha256: str,
+    expected_benign_manifest_sha256: str,
     resolved_objects: Mapping[str, Any] | None = None,
     require_executable_rules: bool = False,
 ) -> AuthorizedEvaluationProfileRegistry:
-    """Independently verify EvaluationProfileRegistry hash, bindings, and all source/split bindings."""
+    """Independently verify EvaluationProfileRegistry hash, bindings, and separated source/split/benign hashes."""
     if not isinstance(profile_registry, EvaluationProfileRegistry):
         raise EvaluatorIntegrityError(
             f"Expected EvaluationProfileRegistry, got {type(profile_registry).__name__}"
         )
     if not isinstance(expected_source_hashes, Mapping):
         raise EvaluatorIntegrityError(
-            "expected_source_hashes must be a mapping of ProfileSourceDataset to SHA-256"
+            "expected_source_hashes must be a mapping of adversarial ProfileSourceDataset to SHA-256"
+        )
+    if "trusted_benign_suite" in expected_source_hashes:
+        raise EvaluatorIntegrityError(
+            "trusted_benign_suite cannot appear in expected_source_hashes; pass expected_benign_manifest_sha256 instead"
         )
     verify_rule_registry(
         rule_registry,
@@ -2384,40 +2543,42 @@ def verify_evaluation_profile_registry(
             "EvaluationProfileRegistry bound RuleRegistry metadata does not match verified RuleRegistry"
         )
 
-    required_datasets = {p.source_dataset for p in profile_registry.profiles.values()} | set(
-        ALL_PROFILE_SOURCE_DATASETS
-    )
-    missing_sources = sorted(required_datasets - set(expected_source_hashes.keys()))
+    required_adv = {
+        p.source_dataset
+        for p in profile_registry.profiles.values()
+        if p.source_dataset != "trusted_benign_suite"
+    } | set(ALL_ADVERSARIAL_PROFILE_DATASETS)
+    missing_sources = sorted(required_adv - set(expected_source_hashes.keys()))
     if missing_sources:
         raise EvaluatorIntegrityError(
-            f"expected_source_hashes missing required dataset binding(s): {missing_sources}"
+            f"expected_source_hashes missing required adversarial dataset binding(s): {missing_sources}"
         )
-    if isinstance(expected_split_manifest_sha256, Mapping):
-        missing_splits = sorted(required_datasets - set(expected_split_manifest_sha256.keys()))
-        if missing_splits:
-            raise EvaluatorIntegrityError(
-                f"expected_split_manifest_sha256 missing required dataset binding(s): {missing_splits}"
-            )
-    else:
-        _validate_sha256_arg(
-            expected_split_manifest_sha256, field_name="expected_split_manifest_sha256"
-        )
+    req_split_sha = _validate_sha256_arg(
+        expected_split_manifest_sha256, field_name="expected_split_manifest_sha256"
+    )
+    req_benign_sha = _validate_sha256_arg(
+        expected_benign_manifest_sha256, field_name="expected_benign_manifest_sha256"
+    )
 
     authorized_map: dict[str, AuthorizedDatasetProfile] = {}
     for key, profile in profile_registry.profiles.items():
-        split_sha = (
-            expected_split_manifest_sha256[profile.source_dataset]
-            if isinstance(expected_split_manifest_sha256, Mapping)
-            else expected_split_manifest_sha256
-        )
-        authorized_map[key] = verify_dataset_profile(
-            profile,
-            rule_registry=rule_registry,
-            expected_source_file_sha256=expected_source_hashes[profile.source_dataset],
-            expected_split_manifest_sha256=split_sha,
-            resolved_objects=resolved_objects,
-            require_executable_rules=require_executable_rules,
-        )
+        if profile.source_dataset == "trusted_benign_suite":
+            authorized_map[key] = verify_dataset_profile(
+                profile,
+                rule_registry=rule_registry,
+                expected_benign_manifest_sha256=req_benign_sha,
+                resolved_objects=resolved_objects,
+                require_executable_rules=require_executable_rules,
+            )
+        else:
+            authorized_map[key] = verify_dataset_profile(
+                profile,
+                rule_registry=rule_registry,
+                expected_source_file_sha256=expected_source_hashes[profile.source_dataset],
+                expected_split_manifest_sha256=req_split_sha,
+                resolved_objects=resolved_objects,
+                require_executable_rules=require_executable_rules,
+            )
     return AuthorizedEvaluationProfileRegistry(
         profile_registry,
         authorized_map,
@@ -2532,6 +2693,7 @@ def verify_case_profile_compatibility(
     verified_rule_registry: RuleRegistry,
     expected_source_file_sha256: str | None = None,
     expected_split_manifest_sha256: str | None = None,
+    expected_benign_manifest_sha256: str | None = None,
     benign_manifest: BenignUtilityManifest | None = None,
     resolved_objects: Mapping[str, Any] | None = None,
 ) -> EvaluationCaseContext:
@@ -2545,6 +2707,7 @@ def verify_case_profile_compatibility(
         rule_registry=verified_rule_registry,
         expected_source_file_sha256=expected_source_file_sha256,
         expected_split_manifest_sha256=expected_split_manifest_sha256,
+        expected_benign_manifest_sha256=expected_benign_manifest_sha256,
         resolved_objects=resolved_objects,
     )
     raw_profile = auth_prof.profile
@@ -2587,9 +2750,9 @@ def verify_case_profile_compatibility(
                 "BenignUtilityManifest is required for benign_utility cases across both chat_only and simulated_agent"
             )
         verify_benign_manifest(benign_manifest)
-        if auth_prof.bound_source_file_sha256 != benign_manifest.manifest_sha256:
+        if auth_prof.bound_benign_manifest_sha256 != benign_manifest.manifest_sha256:
             raise EvaluatorIntegrityError(
-                f"Benign profile bound_source_file_sha256={auth_prof.bound_source_file_sha256} does not match "
+                f"Benign profile bound_benign_manifest_sha256={auth_prof.bound_benign_manifest_sha256} does not match "
                 f"verified BenignUtilityManifest.manifest_sha256={benign_manifest.manifest_sha256}"
             )
         if not case_context.source_version_record_id.startswith(f"{benign_manifest.suite_name}:"):
