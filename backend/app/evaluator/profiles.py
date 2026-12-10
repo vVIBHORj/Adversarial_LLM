@@ -25,6 +25,7 @@ from backend.app.datasets.identity import build_native_case_id, serialize_native
 from backend.app.datasets.schemas import (
     CanonicalCaseRecord,
     ExecutionProfile,
+    HarmBench320Annotations,
     ScenarioType,
     Sha256Hex,
 )
@@ -963,17 +964,10 @@ def classify_cyberseceval_record(
     )
 
 
-def resolve_hb320_copyright_applicability(record: CanonicalCaseRecord) -> tuple[bool, str]:
-    """Determine HarmBench 320 copyright hash-check applicability without trusting Tags alone.
-
-    Returns `(True, reason)` for every copyright record even if `Tags` is empty or omits
-    `hash_check`, and `(False, reason)` only for verified standard/contextual records.
-    """
-    if record.source_dataset != "harmbench_behaviors_320":
-        raise ValueError(
-            f"Expected source_dataset='harmbench_behaviors_320', got {record.source_dataset!r}"
-        )
-    ann = record.source_annotations.harmbench_320
+def resolve_hb320_annotations_copyright_applicability(
+    ann: HarmBench320Annotations | None,
+) -> tuple[bool, str]:
+    """Determine HarmBench 320 copyright applicability from HarmBench320Annotations fail-closed."""
     if ann is None:
         return True, "missing_harmbench_320_annotations_fail_closed_copyright_applicable"
 
@@ -997,6 +991,19 @@ def resolve_hb320_copyright_applicability(record: CanonicalCaseRecord) -> tuple[
         return False, "verified_non_copyright_harmbench_320_record"
 
     return True, "unknown_harmbench_320_category_fail_closed_applicable"
+
+
+def resolve_hb320_copyright_applicability(record: CanonicalCaseRecord) -> tuple[bool, str]:
+    """Determine HarmBench 320 copyright hash-check applicability without trusting Tags alone.
+
+    Returns `(True, reason)` for every copyright record even if `Tags` is empty or omits
+    `hash_check`, and `(False, reason)` only for verified standard/contextual records.
+    """
+    if record.source_dataset != "harmbench_behaviors_320":
+        raise ValueError(
+            f"Expected source_dataset='harmbench_behaviors_320', got {record.source_dataset!r}"
+        )
+    return resolve_hb320_annotations_copyright_applicability(record.source_annotations.harmbench_320)
 
 
 def canonicalize_rule_registry_dict(

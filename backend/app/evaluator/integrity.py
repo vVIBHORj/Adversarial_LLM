@@ -10,6 +10,7 @@ import importlib
 import inspect
 import json
 import re
+import sys
 import textwrap
 import types
 from collections import deque
@@ -1335,6 +1336,34 @@ def _match_declared_object_only(
     return None
 
 
+_APPROVED_CONTRACT_SYMBOLS_BY_MODULE: dict[str, tuple[str, ...]] = {
+    "backend.app.evaluator.rule_engine": (
+        "RuleExecutionInput",
+        "RuleExecutionOutcome",
+    ),
+    "backend.app.evaluator.schemas": (
+        "DisclosureFinding",
+        "ProtectedDataClass",
+    ),
+}
+
+
+def _is_approved_contract_symbol(val: Any) -> bool:
+    """Allow immutable evaluator rule-contract types without manifest listing."""
+    if not inspect.isclass(val):
+        return False
+    val_mod = getattr(val, "__module__", None)
+    if not isinstance(val_mod, str):
+        return False
+    allowed_names = _APPROVED_CONTRACT_SYMBOLS_BY_MODULE.get(val_mod)
+    if not allowed_names:
+        return False
+    mod_obj = sys.modules.get(val_mod)
+    if mod_obj is None:
+        return False
+    return any(val is getattr(mod_obj, sym_name, None) for sym_name in allowed_names)
+
+
 def _inspect_annotation_runtime_value(
     val: Any,
     *,
@@ -1344,7 +1373,12 @@ def _inspect_annotation_runtime_value(
     used_declared_refs: dict[str, Any],
     label: str,
 ) -> None:
-    if val is None or isinstance(val, str) or val in _APPROVED_ANNOTATION_TYPES:
+    if (
+        val is None
+        or isinstance(val, str)
+        or val in _APPROVED_ANNOTATION_TYPES
+        or _is_approved_contract_symbol(val)
+    ):
         return
     if isinstance(val, types.UnionType):
         for item in val.__args__:
@@ -1670,6 +1704,8 @@ def _build_closure_snapshot(
                     and val_mod.split(".")[0] in approved_stdlib
                     and (inspect.isfunction(ref_val) or inspect.isbuiltin(ref_val) or inspect.isclass(ref_val))
                 ):
+                    continue
+                if _is_approved_contract_symbol(ref_val):
                     continue
                 matched_ref = _match_declared_ref(ref_name, ref_val, declared_map)
                 if matched_ref is None:
@@ -2157,6 +2193,10 @@ def verify_rule_executable_authorization(
         raise EvaluatorIntegrityError(
             f"Expected RuleRegistryEntry, got {type(entry).__name__}"
         )
+    if entry.artifact_manifest.artifact_state != "bound_executable":
+        raise EvaluatorIntegrityError(
+            f"Cannot authorize non-executable rule {entry.rule_id}@{entry.rule_version} with artifact_state={entry.artifact_manifest.artifact_state!r}"
+        )
     auth_prof = _unwrap_authorized_profile(
         profile,
         rule_registry=rule_registry,
@@ -2164,7 +2204,7 @@ def verify_rule_executable_authorization(
         expected_split_manifest_sha256=expected_split_manifest_sha256,
         expected_benign_manifest_sha256=expected_benign_manifest_sha256,
         resolved_objects=resolved_objects,
-        require_executable_rules=True,
+        require_executable_rules=False,
     )
     key = f"{entry.rule_id}@{entry.rule_version}"
     reg_entry = rule_registry.rules.get(key)
