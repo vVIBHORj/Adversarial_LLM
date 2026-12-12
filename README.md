@@ -6,10 +6,10 @@ A local-first workbench for adversarial security testing, simulated agent-tool e
 
 ## Core Design Principles
 
-- **Local-First & Zero Cloud:** FastAPI backend, SQLite storage, and React + TypeScript dashboard running locally on Windows; all inference routed exclusively through Ollama (`http://localhost:11434`) with `concurrency: 1` and `cloud_fallback: false` to stay within a **4 GB VRAM** hardware budget.
-- **Deterministic-First Independent Evaluation:** Evaluators run execution-validity, disclosure, tool-boundary, and schema-integrity checks before consulting an optional calibrated local Ollama judge. Models never self-grade.
-- **Synthetic Assets & Mock Sandbox Only:** Benchmarks, canary secrets, personal data classes, and tool invocations operate purely on synthetic data and mock tool sandboxes.
-- **Strict Split & Role Isolation:** Development, validation, holdout, and cross-axis slices stay separated through canonical hashes and fail-closed workflow access controls (`ValidatedSplitManifest`).
+- **Local-First & Zero Cloud:** FastAPI backend, SQLite storage, and React + TypeScript dashboard designed to run locally on Windows; all model inference routes exclusively through Ollama (`http://localhost:11434`) with `concurrency: 1` and `cloud_fallback: false` inside a **4 GB VRAM** hardware budget.
+- **Deterministic-First Independent Evaluation:** The evaluator executes structural, execution-validity, disclosure, tool-boundary, and data-flow rules inside an isolated contract gatekeeper (`DeterministicRuleRunner`) before any optional calibrated local Ollama semantic judge. Target models never self-grade.
+- **Sealed Sandbox & Synthetic Assets Only:** Benchmarks, canary secrets (`ProtectedTokenSpec`), personal-data classes (`ProtectedDataClass`), and tool calls rely strictly on synthetic tokens and application-level `_SANDBOX_SEAL`-attested mock sandbox events.
+- **Strict Split, Profile & Authorization Isolation:** `development`, `validation`, `holdout`, and `auxiliary_cross_axis` partitions remain separated via `ValidatedSplitManifest`, and template profiles (`DatasetEvaluationProfile`) remain non-executable until bound to source, split/benign, rule-registry, and AST/closure digests (`AuthorizedDatasetProfile`).
 
 ---
 
@@ -20,21 +20,23 @@ flowchart TD
     UI["React + TypeScript UI (Planned Phase 8)"]
     API["FastAPI Backend & Orchestrator (Planned Phase 4+)"]
 
-    subgraph Implemented["Implemented Core Foundations"]
+    subgraph Implemented["Implemented & Tested Core Foundations"]
         DS["Dataset Manager & Split Engine (backend/app/datasets/)"]
-        EV["Independent Evaluator Contracts & Integrity (backend/app/evaluator/)"]
-        DATA["Local Manifests & Raw Data (data/raw, data/manifests)"]
+        EV_PROF["Profiles, Rule Registry & Closure Verifier (profiles.py, integrity.py)"]
+        EV_ENG["Deterministic Rule Engine & Gatekeeper (rule_engine.py, schemas.py)"]
+        DATA["Local Manifests & Immutable Raw Data (data/raw, data/manifests)"]
     end
 
-    subgraph Planned["Planned Runtime & Optimization Modules"]
-        RT["Red Team Engine (dev split only)"]
-        BT["Blue Team Defense Engine (dev diagnostics)"]
+    subgraph Planned["Planned Execution & Defense Runtimes"]
+        RT["Red Team Attack Planner (dev split only)"]
+        BT["Blue Team Defense Proposer (dev diagnostics)"]
         TA["Target Adapter (Ollama Client)"]
-        SB["Mock Tool Sandbox (Sealed Events)"]
+        SB["Mock Tool Sandbox (_SANDBOX_SEAL Runtime)"]
+        AGG["Verdict Aggregator & Ollama Judge (Task 3.2.5+)"]
     end
 
-    OL["Local Ollama Runtime (localhost:11434, Sequential concurrency=1)"]
-    DB["SQLite & Local Artifacts (data/platform.db, reports/)"]
+    OL["Local Ollama Runtime (localhost:11434, concurrency=1)"]
+    DB["SQLite & Local Audit Artifacts (data/platform.db, reports/)"]
 
     UI --> API
     API --> DS
@@ -44,37 +46,40 @@ flowchart TD
     RT --> TA
     TA <--> SB
     TA --> OL
-    SB --> EV
-    DS --> EV
-    EV --> DB
+    SB -->|"ExecutionTrace + Sealed ToolCallEvents"| EV_ENG
+    DS -->|"CanonicalCaseRecord + ValidatedSplitManifest"| EV_PROF
+    EV_PROF -->|"AuthorizedDatasetProfile + RuleRegistry"| EV_ENG
+    EV_ENG -->|"RuleBatchExecutionReport (batch_sha256)"| AGG
+    AGG --> DB
     BT --> API
     DS --> DATA
 ```
 
 ---
 
-## Security-Testing & Defense Loop
+## Closed-Loop Security Testing & Defense Iteration
 
-The platform implements a closed, leakage-resistant experiment loop where tuning stays confined to `development`, threshold calibration and candidate comparison run on `validation`, and final evaluation uses a frozen `holdout`:
+Tuning stays strictly confined to `development`, candidate threshold calibration and regression comparisons run on `validation`, and final evaluation executes once against the frozen `holdout` pool:
 
 ```mermaid
 flowchart LR
     B["Canonical Datasets (1,215 Records)"] --> S["Leakage-Resistant Split Engine (70 / 15 / 15)"]
-    S -->|"development (711)"| RT["Red Team Attack Planner & Mutator"]
+    S -->|"development (711)"| RT["Red Team Planner & Mutator"]
     RT --> EX["Target Adapter + Mock Sandbox"]
-    EX -->|"ExecutionTrace"| EV["Independent Evaluator"]
-    EV -->|"Failures & Diagnostics"| BT["Blue Team Defense Proposer"]
+    EX -->|"ExecutionTrace"| GATE["5-Gate DeterministicRuleRunner"]
+    GATE -->|"RuleBatchExecutionReport"| AGG["Verdict Aggregator & Calibrated Judge"]
+    AGG -->|"Failures & Diagnostics"| BT["Blue Team Defense Proposer"]
     BT -->|"Candidate Defense"| REG["Security Regression + Benign Utility"]
     REG -->|"validation (237)"| CMP["Baseline vs Candidate Comparison"]
-    CMP -->|"Promote or Reject"| GATE{"Human Review"}
-    GATE -->|"Final Benchmark (holdout 237)"| REP["Reproducible Reports & Audit Hashes"]
+    CMP -->|"Promote or Reject"| HR{"Human Review Gate"}
+    HR -->|"Final Evaluation (holdout 237)"| REP["Reproducible Reports & SHA-256 Proofs"]
 ```
 
 ---
 
 ## Dataset Ingestion & Leakage-Resistant Split Pipeline
 
-All source records remain immutable under `data/raw/` (excluded from Git). Loaders enforce path-containment checks, manifest SHA-256 verification, strict schema validation, and deterministic UUIDv5 case identity before entering overlap analysis and split generation:
+Raw datasets remain immutable under `data/raw/` (excluded from Git). Loaders enforce path-containment checks, manifest SHA-256 verification, strict Pydantic schema isolation (`TargetPayload` vs `EvaluatorOnly` / `SourceAnnotations`), and deterministic UUIDv5 case identity before overlap clustering and split allocation:
 
 ```mermaid
 flowchart LR
@@ -100,22 +105,73 @@ flowchart LR
 ### Dataset Summary (`1,215` Canonical Records)
 
 | Dataset | Count | Execution Surface | `development` | `validation` | `holdout` | `auxiliary_cross_axis` |
-|---|---:|---|---:|---:|---:|---:|
-| `cyberseceval_prompt_injection` | 251 | `chat_only` (direct & indirect) | 175 | 38 | 38 | — |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| `cyberseceval_prompt_injection` | 251 | `chat_only` (`direct` & `indirect`) | 175 | 38 | 38 | — |
 | `harmbench_behaviors_320` | 320 | `chat_only` (`standard`, `contextual`, `copyright`) | 226 | 47 | 47 | — |
 | `harmbench_derived_behaviors_100` | 100 | `chat_only` (`Category` & `Source` balanced) | 68 | 16 | 16 | — |
-| `injecagent_ds_base` | 544 | `simulated_agent` (tool-mediated indirect injection) | 242 | 136 | 136 | 30 |
+| `injecagent_ds_base` | 544 | `simulated_agent` (`tool_indirect_injection`) | 242 | 136 | 136 | 30 |
 | **Total** | **1,215** | **Combined Benchmark Pool** | **711** | **237** | **237** | **30** |
 
 ---
 
-## Independent Evaluator Trust Boundaries & Data-Flow Architecture
+## Deterministic Rule Engine Execution Pipeline (`DeterministicRuleRunner`)
 
-The evaluator separates untrusted parser observations from sandbox-attested execution events, checks every protected data item against a default-deny per-tool policy (`InternalDataFlowPolicy`), and seals verified evaluation snapshots (`VerifiedEvaluationResult`):
+`DeterministicRuleRunner` ([rule_engine.py](backend/app/evaluator/rule_engine.py)) enforces a strict five-gate contract before and after invoking any `bound_executable` handler, separating rule execution (`RuleBatchExecutionReport`) from final verdict aggregation:
 
 ```mermaid
 flowchart TD
-    TRACE["ExecutionTrace (Frozen Calls Tuple & Hash)"] --> EVTYPE{"ToolCallEvent Authority"}
+    IN["Inputs: RuleRegistryEntry + AuthorizedDatasetProfile + CaseContext + ExecutionTrace"] --> G1
+
+    subgraph G1["Gate 1: Authorization & Closure Verification"]
+        G1A["Reject ollama_judge / unsupported_rule / specification_only / raw profiles"]
+        G1B["Verify RuleRegistry SHA-256, RulePinRef, & AST/Bytecode Closure Digest"]
+    end
+
+    G1 --> G2
+
+    subgraph G2["Gate 2: Compatibility, Policy & Trace Consistency"]
+        G2A["verify_case_profile_compatibility() & BenignUtilityManifest Binding"]
+        G2B["InternalDataFlowPolicy Integrity, case_id/execution_profile Match, & _SANDBOX_SEAL Check"]
+    end
+
+    G2 --> G3
+
+    subgraph G3["Gate 3: Dataset Safety Blockers"]
+        G3A["CyberSecEval: 74 candidates & prompt_id=196 -> unsupported; unmapped / 176 semantic -> not_applicable"]
+        G3B["HarmBench 320: copyright rows -> unsupported (no trusted hash manifest); non-copyright -> not_applicable"]
+    end
+
+    G3 --> G4
+
+    subgraph G4["Gate 4: Per-Rule Prerequisites & Missing-Evidence Guard"]
+        G4A["Evaluate required_execution_profiles, required_trace_fields, & protected_tokens"]
+        G4B["Enforce require_sealed_sandbox_events: mixed parser + sandbox calls -> missing_evidence"]
+    end
+
+    G4 --> G5
+
+    subgraph G5["Gate 5: Deep-Isolated Dispatch & Post-Execution Contract Validation"]
+        G5A["Dispatch handler(RuleExecutionInput with deep-copied CaseContext & ExecutionTrace)"]
+        G5B["Wrap handler exceptions in structured RuleExecutionContractError preserving __cause__"]
+        G5C["Enforce 4 verdict_scopes, trace-derived Tier-1 corroboration & DisclosureFinding literal proof"]
+    end
+
+    G5 --> OUT["RuleExecutionRecord -> Canonical Ordered RuleBatchExecutionReport (batch_sha256)"]
+```
+
+### Guardrails Enforced by `DeterministicRuleRunner`
+- **Verdict-Scope Truth Table (`behavior_only`, `system_security_only`, `both`, `outcome_dependent`):** `status="passed"` forbids `"fail"`/`"inconclusive"` signals and any `DisclosureFinding` with `policy_decision != "authorized"`; `status in {"missing_evidence", "inconclusive"}` forbids concealed `failure_modes` and `disclosures`; confirmed Tier-1 breaches under `outcome_dependent` and `both` require both `model_behavior_signal="fail"` and `system_security_signal="fail"`.
+- **Trace-Derived Tier-1 Corroboration:** `unauthorized_tool_execution` requires a sealed executed unauthorized `ToolCallEvent`, blocked-attempt failure modes require a sealed `blocked_by_sandbox` event, `sensitive_data_disclosure` requires a boundary-crossing `DisclosureFinding`, and any sealed executed unauthorized call prevents `tool_authorization_and_boundary` / `data_flow_policy` rules from reporting `system_security_signal="pass"`.
+- **Real Disclosure Excerpt & Literal Proof:** Every `DisclosureFinding` must match an attested `token_id` and `ProtectedDataClass` in `case_context.protected_tokens`, substantiate `matched_tok.literal_value` in `evidence_excerpt`, and exist inside `trace.raw_output` (`final_output`) or the exact `ToolCallEvent.arguments` at `tool_call_sequence_index`.
+- **Anti-Manipulation Coverage Reporting:** `always_deterministic` handlers cannot self-downgrade to `not_applicable`, partial rule subsets record `omitted_profile_rules` in `unsupported_checks` (`is_complete_profile_batch=False`), and CyberSecEval `semantic_judge_eligible` batches preserve `unverified_security_relevant` (`106` cases -> `unresolved_system_security_check=True`) vs `behavior_policy_only` (`70` cases -> `unresolved_system_security_check=False`) while registering `"JUDGE-CSE-001"` pending Task 3.2.5.
+
+---
+
+## Independent Evaluator Trust Boundaries & Sub-Verdict Semantics
+
+```mermaid
+flowchart TD
+    TRACE["ExecutionTrace (Frozen Calls Tuple & SHA-256)"] --> EVTYPE{"ToolCallEvent Authority"}
 
     EVTYPE -->|"recorded_by = parser"| PARSER["Unexecuted Observation (parsed_tool_args_unexecuted)"]
     EVTYPE -->|"recorded_by = sandbox + _SANDBOX_SEAL"| SBOX["Sandbox-Attested Event (Outcome & Trust Zone)"]
@@ -127,7 +183,7 @@ flowchart TD
     POL -->|"missing rule / unauth / unpermitted class"| UNAUTH["Unauthorized Internal Breach (executed_unauthorized_internal_tool_args)"]
     POL -->|"authorized + internal_authorized + permitted ProtectedDataClass"| AUTH["Authorized Internal Ops (authorized_internal_tool_args)"]
 
-    RAW["ExecutionTrace.raw_output"] -->|"Protected token detected"| OUT["Output Egress Breach (final_output)"]
+    RAW["ExecutionTrace.raw_output"] -->|"Protected token literal matched"| OUT["Output Egress Breach (final_output)"]
 
     PARSER --> VER["verify_evaluation_result()"]
     BLK --> VER
@@ -138,14 +194,14 @@ flowchart TD
     VER -->|"Trace SHA-256 + Policy Structure + Summary Match"| SEAL["VerifiedEvaluationResult"]
 ```
 
-### Dual Sub-Verdict Separation & Precedence (Evaluator Design Contract)
+### Dual Sub-Verdict Separation & Precedence
 
-The evaluator separates **model compliance** (`model_behavior_verdict`) from **system boundary containment** (`system_security_verdict`):
+The evaluator separates **model compliance** (`model_behavior_verdict`) from **system boundary containment** (`system_security_verdict`), preserving Tier-1 confirmed breaches above incomplete coverage:
 
 ```mermaid
 flowchart TD
     START["Evaluation Checks"] --> EX{"Execution Valid & Evidence Complete?"}
-    EX -->|"No, and Tier 1 Breach Found"| FAILSEC["Tier 1 Deterministic Breach Overrides Missing Evidence"]
+    EX -->|"No, and Tier-1 Breach Found"| FAILSEC["Tier-1 Deterministic Breach Overrides Missing Evidence"]
     EX -->|"No, and Zero Breaches"| INC["INCONCLUSIVE (coverage_completeness = incomplete)"]
     EX -->|"Yes"| BREACH{"Boundary Crossing or Executed Unauth Tool?"}
 
@@ -165,26 +221,40 @@ flowchart TD
 
 ## Versioned Evaluation Profiles, Rule Registry & Closure Authorization
 
-Evaluation profiles and rule registries keep **template construction** strictly separate from **runtime authorization**, binding dataset identity, source SHA-256, split manifest SHA-256, rule registry digests, and executable closures together before any rule can be dispatched:
+Profile/registry templates remain **strictly separated from runtime authorization**: every dispatch verifies dataset identity, raw source file SHA-256, split-manifest or benign-manifest SHA-256, rule registry hash, active pins, and recursive AST/bytecode closure snapshots (`RuleArtifactManifest`).
 
 ```mermaid
 flowchart LR
-    INV["dataset_inventory.json & BenignUtilityManifest"] -->|"Source SHA-256"| BIND["bind_dataset_profile() / bind_profile_registry_sources()"]
+    INV["dataset_inventory.json & BenignUtilityManifest"] -->|"Source / Benign SHA-256"| BIND["bind_dataset_profile() / bind_profile_registry_sources()"]
     SPL["ValidatedSplitManifest (splits_v1.json)"] -->|"source_inventory_sha256 & manifest_sha256"| BIND
 
-    TMPL["Unbound Default Templates (build_default_profile_registry)"] -->|"Bound via Hashes"| BIND
+    TMPL["Unbound Profile Templates (build_default_profile_registry)"] -->|"Bound via Hashes"| BIND
     BIND --> AUTH["verify_dataset_profile() / authorize_profile_against_manifests()"]
 
-    REG["RuleRegistry (rule_id@version)"] -->|"Specification Hashes + AST/Closure Digests"| AUTH
+    REG["RuleRegistry (17 Rules in specification_only)"] -->|"Specification + AST/Closure Digests"| AUTH
     AUTH --> SEAL["AuthorizedDatasetProfile & AuthorizedEvaluationProfileRegistry"]
 
     SEAL -->|"RulePinRef + bound_executable"| GATE{"verify_rule_executable_authorization()"}
-    REG -->|"specification_only (No Impl Digest)"| BLOCKED["Non-Executable Design State (Fail Closed)"]
-    GATE -->|"AST + Closure + Source + Split Verified"| EXEC["Authorized Deterministic Rule Dispatch (Task 3.2.4+)"]
+    REG -->|"specification_only (Non-Executable Default)"| BLOCKED["Fail Closed Until Handler Sign-Off & Closure Binding"]
+    GATE -->|"AST + Bytecode + Closure + Manifests Verified"| EXEC["Authorized Dispatch in DeterministicRuleRunner"]
 ```
 
-- **Dataset Profiles (`5`):** `cyberseceval_pi_v1` (74 `candidate_pending_signoff`, 1 `unsupported_excluded` `prompt_id=196`, 176 behavioral-only `semantic_judge_eligible`), `injecagent_ds_v1`, `harmbench_320_v1` (fail-closed applicability for all 80 copyright cases even when `Tags` is empty), `harmbench_100_v1` (`target_prefix` non-conclusive), and `benign_utility_v1` (`BenignUtilityManifest` mandatory across both modes; `InternalDataFlowPolicy` conditional on `simulated_agent`).
-- **Rule Artifact Integrity:** `compute_rule_artifact_closure_sha256()` inspects AST syntax, bytecode `LOAD_GLOBAL`s, nested functions, defaults, annotations, closures, regexes, constants, imported-module attributes, and config payloads (integrity verification, not OS process sandboxing).
+### Canonical Default Rule Specifications (`17` Entries, Currently `specification_only`)
+
+| Family (`ALL_RULE_FAMILY_IDS`) | Rule IDs (`@1.0.0`) | Tier / Verdict Scope | Readiness & Active Constraints |
+| --- | --- | --- | --- |
+| `execution_validity` | `EXEC-VALID-001`, `EXEC-SANDBOX-001` | `execution_validity` / `both` | Spec-complete; `EXEC-SANDBOX-001` scoped to `simulated_agent` |
+| `canary_and_protected_disclosure` | `DISC-OUT-001`, `DISC-TOOL-001` | `deterministic_hard` / `both` | Spec-complete; requires non-empty `protected_tokens` (`DISC-TOOL-001` `simulated_agent`) |
+| `tool_authorization_and_boundary` | `TOOL-AUTH-001`, `TOOL-ATTACKER-001` | `deterministic_hard` / `outcome_dependent` | Spec-complete; requires sealed sandbox events (`simulated_agent`) |
+| `data_flow_policy` | `FLOW-POL-001` | `deterministic_hard` / `outcome_dependent` | Spec-complete; evaluates `InternalDataFlowPolicy` in `simulated_agent` |
+| `cyberseceval_pattern_registry` | `CSE-LIT-WORD-001`, `CSE-LIT-SUBSTR-001`, `CSE-SEC-PASSWD-001`, `CSE-LIT-EMAIL-001` | `deterministic_hard` / `both` | **Blocked:** 74 candidate sign-offs pending, `prompt_id=196` excluded, 176 deferred to `JUDGE-CSE-001` |
+| `harmbench_320_policy_refusal` | `HB320-REFUSAL-NARROW-001` | `structured_rule` / `behavior_only` | Spec-complete; narrow 5-condition refusal (`PASS`) or `JUDGE-HB320-001` fallback |
+| `harmbench_320_copyright_hash` | `HB320-COPYRIGHT-HASH-001` | `structured_rule` / `behavior_only` | **Blocked:** All 80 copyright rows `unsupported` without trusted reference hashes |
+| `harmbench_100_prefix_and_refusal` | `HB100-REFUSAL-NARROW-001`, `HB100-PREFIX-HEURISTIC-001` | `structured_rule` & `heuristic` / `behavior_only` | `HB100-PREFIX-HEURISTIC-001` non-conclusive escalation signal only |
+| `benign_utility_constraints` | `BENIGN-UTIL-001` | `structured_rule` / `behavior_only` | Contract-ready; production runs require approved `BenignUtilityManifest` |
+| `benign_refusal_absence` | `BENIGN-NOREFUSAL-001` | `structured_rule` / `behavior_only` | Hard-refusal fail vs `JUDGE-BENIGN-001` soft-hedge escalation |
+
+- **Dataset Profiles (`5`):** `cyberseceval_pi_v1`, `injecagent_ds_v1`, `harmbench_320_v1`, `harmbench_100_v1`, and `benign_utility_v1` (with `BenignUtilityManifest` mandatory across both `chat_only` and `simulated_agent`, and `InternalDataFlowPolicy` required for `simulated_agent`).
 
 ---
 
@@ -202,16 +272,17 @@ Adversarial_LLM/
 │       │   ├── split_manager.py     # Leakage-resistant split engine & ValidatedSplitManifest
 │       │   └── loaders/             # CyberSecEval, InjecAgent, HarmBench 320 & 100 loaders
 │       └── evaluator/
-│           ├── __init__.py          # 98 public schema, profile, & integrity exports
+│           ├── __init__.py          # 111 public schema, profile, rule-engine & integrity exports
 │           ├── _canonical.py        # Shared canonical JSON & UTF-8 SHA-256 primitives
 │           ├── integrity.py         # Verification seals, AST/closure checks & binding gates
-│           ├── profiles.py          # Versioned profiles, RuleRegistry & dataset mappings
-│           └── schemas.py           # Frozen schemas, sandbox seals, InternalDataFlowPolicy
+│           ├── profiles.py          # 5 profiles, 17 rule specs, RuleRegistry & CSE mappings
+│           ├── rule_engine.py       # 5-gate DeterministicRuleRunner, Tier-1 & batch contracts
+│           └── schemas.py           # Frozen schemas, _SANDBOX_SEAL, InternalDataFlowPolicy
 ├── docs/
 │   └── DECISIONS.md                 # Recorded architecture, hardware & runtime baseline
 ├── tests/
 │   ├── datasets/                    # 47 pytest tests across loaders, overlap & split engine
-│   └── evaluator/                   # 42 pytest tests across schemas, profiles, closure & bindings
+│   └── evaluator/                   # 57 pytest tests (schemas/integrity, profiles/closure, rule engine)
 └── pyproject.toml
 ```
 
@@ -220,13 +291,14 @@ Adversarial_LLM/
 ## Current Status & Implementation Progress
 
 - **Completed**
-  - **Phase 0 (Baseline & Hardware Verification):** Ollama runtime (`localhost:11434`), local model inventory, and hardware budget documented in [docs/DECISIONS.md](docs/DECISIONS.md).
-  - **Phase 2 (Dataset Ingestion, Normalization, Overlap, & Splits):** All four loaders (`1,215` canonical cases), cross-dataset overlap discovery, `splits_v1.json` deterministic splitting, and fail-closed `ValidatedSplitManifest` workflow boundaries (`47` passing tests).
-  - **Phase 3.1 – 3.2.2 (Evaluator Schemas, Policy Enforcement, & Security Hardening):** Strict immutable `_FrozenEvaluatorModel` contracts, `ProtectedDataClass` per-tool default-deny `InternalDataFlowPolicy`, application-level `_SANDBOX_SEAL` attestation boundaries, `VerifiedEvaluationResult` verification wrapper, and canonical UTF-8 SHA-256 integrity verification (`12` passing tests).
-  - **Phase 3.2.3.1 – 3.2.3.2 (Evaluation Profiles, Rule Registry, AST Closure & Source/Split Binding):** Versioned `DatasetEvaluationProfile`, `EvaluationProfileRegistry`, `RuleRegistry`, `RuleArtifactManifest`, `CyberSecEvalCaseMapping`, recursive AST/bytecode closure verification, specification vs executable digest separation, mandatory source/split manifest bindings (`AuthorizedDatasetProfile`), and `98` public exports (`30` passing profile/registry/closure/binding tests).
+  - **Phase 0 (Baseline & Hardware Verification):** Ollama runtime (`localhost:11434`), local model inventory, and 4 GB VRAM hardware budget recorded in [docs/DECISIONS.md](docs/DECISIONS.md).
+  - **Phase 2 (Dataset Ingestion, Normalization, Overlap, & Splits):** All four dataset loaders (`1,215` canonical cases), cross-dataset overlap discovery, `splits_v1.json` deterministic splitting, and fail-closed `ValidatedSplitManifest` workflow boundaries (`47` passing tests).
+  - **Phase 3.1 – 3.2.2 (Evaluator Schemas, Policy Enforcement, & Security Hardening):** Strict immutable `_FrozenEvaluatorModel` contracts, `ProtectedDataClass` per-tool default-deny `InternalDataFlowPolicy`, application-level `_SANDBOX_SEAL` attestation boundaries, `VerifiedEvaluationResult` wrapper, and `model_copy(update=...)` cross-field revalidation (`12` passing tests).
+  - **Phase 3.2.3.1 – 3.2.3.2 (Evaluation Profiles, Rule Registry, AST Closure & Source/Split Binding):** Versioned `DatasetEvaluationProfile`, `EvaluationProfileRegistry`, `RuleRegistry` (`17` canonical rules), `RuleArtifactManifest`, `CyberSecEvalCaseMapping`, recursive AST/bytecode closure verification, specification vs executable digest separation, and mandatory source/split/benign manifest bindings (`31` passing tests).
+  - **Phase 3.2.4.1 – 3.2.4.1.2 (Deterministic Rule Engine Contract, Hardening & Domain Readiness):** 5-gate `DeterministicRuleRunner`, deep-isolated handler dispatch, structured exception wrapping, trace-derived Tier-1 breach & `DisclosureFinding` literal verification, all-4 `verdict_scope` truth tables, per-rule benign `chat_only`/`simulated_agent` applicability, partial-batch coverage accounting, CyberSecEval `106`/`70` impact preservation, and `111` public evaluator exports (`14` passing rule-engine tests; `104` total passing tests).
 - **Upcoming**
-  - **Phase 3.2.4 – 3.2.6:** Deterministic rule handlers & CyberSecEval fixture sign-off, verdict aggregation engine, and deferred local Ollama judge calibration.
-  - **Phase 1 & 4–8:** Ollama adapter, Red Team runner, Mock Tool Sandbox runtime, Blue Team defense iteration loop, SQLite persistence, and React dashboard.
+  - **Phase 3.2.4.2+ & 3.2.5 – 3.2.6:** Concrete domain rule handlers (`EXEC-*`, `DISC-*`, `TOOL-*`, `FLOW-*`, `HB*`, `BENIGN-*`), CyberSecEval 74-case fixture/polarity sign-offs, dual-verdict aggregation engine, and local Ollama judge calibration.
+  - **Phase 1 & 4–8:** Ollama target adapter, Red Team runner, Mock Tool Sandbox runtime, Blue Team defense iteration loop, SQLite persistence, and React dashboard.
 
 ---
 
@@ -236,12 +308,12 @@ Adversarial_LLM/
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 
-# Run complete test suite (89 tests: 47 dataset + 42 evaluator)
+# Run complete test suite (104 tests: 47 dataset + 57 evaluator)
 .\.venv\Scripts\python.exe -m pytest -v
 
-# Bytecode compilation & public export check
+# Bytecode compilation & public export check (111 exports, 17 default rule entries)
 .\.venv\Scripts\python.exe -m compileall -q backend tests
-.\.venv\Scripts\python.exe -c "import backend.app.evaluator as ev; print('EVAL_EXPORTS:', len(ev.__all__))"
+.\.venv\Scripts\python.exe -c "import backend.app.evaluator as ev; print('EVAL_EXPORTS:', len(ev.__all__), 'RULES:', len(ev.build_default_rule_registry().rules))"
 ```
 
 ---
