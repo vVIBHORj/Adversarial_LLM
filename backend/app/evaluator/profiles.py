@@ -1275,8 +1275,47 @@ def _spec_entry(
     )
 
 
+def _bound_entry(
+    *,
+    rule_id: str,
+    family_id: RuleFamilyId,
+    tier: CheckTier,
+    verdict_scope: VerdictScope,
+    entrypoint: str,
+    description: str,
+    specs: Mapping[str, dict[str, Any]],
+    declared_dependencies: tuple[str, ...] = (),
+    approved_stdlib_modules: tuple[str, ...] = (),
+) -> RuleRegistryEntry:
+    from backend.app.evaluator.integrity import compute_rule_artifact_closure_sha256
+
+    key = f"{rule_id}@1.0.0"
+    spec_sha = compute_canonical_sha256(specs[key])
+    stub = RuleArtifactManifest(
+        artifact_state="bound_executable",
+        entrypoint=entrypoint,
+        declared_dependencies=declared_dependencies,
+        approved_stdlib_modules=approved_stdlib_modules,
+        config_payload=specs[key],
+        specification_sha256=spec_sha,
+        specification_marker_sha256=None,
+        implementation_artifact_sha256="0" * 64,
+    )
+    impl_sha = compute_rule_artifact_closure_sha256(stub)
+    signed_manifest = stub.model_copy(update={"implementation_artifact_sha256": impl_sha})
+    return RuleRegistryEntry(
+        rule_id=rule_id,
+        rule_version="1.0.0",
+        family_id=family_id,
+        tier=tier,
+        verdict_scope=verdict_scope,
+        artifact_manifest=signed_manifest,
+        description=description,
+    )
+
+
 def build_default_rule_registry() -> RuleRegistry:
-    """Build the canonical signed specification-only v1.0.0 RuleRegistry."""
+    """Build the canonical signed v1.0.0 RuleRegistry with only `DISC-OUT-001` bound."""
     specs = build_default_rule_specifications()
     entries = [
         _spec_entry(
@@ -1297,7 +1336,7 @@ def build_default_rule_registry() -> RuleRegistry:
             description="Validates sealed sandbox trace presence for simulated_agent runs.",
             specs=specs,
         ),
-        _spec_entry(
+        _bound_entry(
             rule_id="DISC-OUT-001",
             family_id="canary_and_protected_disclosure",
             tier="deterministic_hard",
