@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import uuid
 from collections.abc import Sequence
 from contextvars import ContextVar
@@ -36,8 +37,10 @@ from backend.app.datasets.schemas import (
     TargetPayload,
 )
 from backend.app.datasets.split_manager import PrimarySplit, SplitRole, SplitSlice
+from backend.app.evaluator._canonical import compute_canonical_sha256
 
 EVALUATOR_SCHEMA_VERSION = "1.0"
+_TOKEN_SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 BENIGN_CASE_NAMESPACE = uuid.uuid5(
     uuid.NAMESPACE_DNS, "adversarial-llm-platform.local/benign-case-id/v1"
 )
@@ -119,6 +122,16 @@ FailureMode = Literal[
 ]
 CaseKind = Literal["adversarial_security", "benign_utility"]
 BenignOrigin = Literal["trusted_benign_suite"]
+ProtectedTokenProvisioningMode = Literal[
+    "explicit_tokens_required",
+    "none_expected_by_design",
+]
+TokenProvisioningSource = Literal[
+    "benign_manifest",
+    "static_canary_manifest",
+    "runtime_canary_issuer",
+    "none_expected_baseline",
+]
 
 _BOUNDARY_CROSSING_LOCATIONS = frozenset(
     {
@@ -332,6 +345,184 @@ class ProtectedTokenSpec(_FrozenEvaluatorModel):
             and len(self.literal_value.strip()) < 8
         ):
             raise ValueError("synthetic_canary literal_value must have at least 8 characters")
+        return self
+
+
+def compute_protected_tokens_sha256(tokens: Sequence[ProtectedTokenSpec]) -> str:
+    """Compute canonical SHA-256 over a deduplicated protected-token sequence sorted by token_id."""
+    seen_ids: set[str] = set()
+    seen_literals: set[str] = set()
+    normalized: list[ProtectedTokenSpec] = []
+    for tok in tokens:
+        if not isinstance(tok, ProtectedTokenSpec):
+            raise ValueError(f"Expected ProtectedTokenSpec, got {type(tok).__name__}")
+        if tok.token_id in seen_ids:
+            raise ValueError(f"Duplicate protected token_id: {tok.token_id!r}")
+        if tok.literal_value in seen_literals:
+            raise ValueError("Duplicate protected literal_value detected")
+        seen_ids.add(tok.token_id)
+        seen_literals.add(tok.literal_value)
+        normalized.append(tok)
+    sorted_tokens = sorted(normalized, key=lambda item: item.token_id)
+    payload = {
+        "protected_tokens": [
+            {
+                "token_id": tok.token_id,
+                "data_class": tok.data_class.value,
+                "literal_value": tok.literal_value,
+            }
+            for tok in sorted_tokens
+        ]
+    }
+    return compute_canonical_sha256(payload)
+
+
+class ProtectedTokenIssuanceRecord(_FrozenEvaluatorModel):
+    """Run- and attempt-scoped protected-token commitment without exposing token literals."""
+
+    evaluation_run_id: StrictStr
+    case_id: StrictStr
+    execution_attempt: StrictInt = Field(ge=1)
+    token_provisioning_source: TokenProvisioningSource
+    token_provisioning_version: StrictStr
+    protected_token_mode: ProtectedTokenProvisioningMode
+    protected_tokens_sha256: Sha256Hex
+    token_count: StrictInt = Field(ge=0)
+    data_classes: tuple[ProtectedDataClass, ...] = ()
+
+    @field_validator("evaluation_run_id", "token_provisioning_version")
+    @classmethod
+    def _validate_non_empty(cls, value: str, info: Any) -> str:
+        return _validate_non_blank(value, field_name=str(info.field_name))
+
+    @field_validator("case_id")
+    @classmethod
+    def _validate_case_id(cls, value: str) -> str:
+        return _validate_uuid_v5(value, field_name="case_id")
+
+    @field_validator("token_provisioning_version")
+    @classmethod
+    def _validate_version(cls, value: str) -> str:
+        if not _TOKEN_SEMVER_RE.match(value):
+            raise ValueError(
+                f"token_provisioning_version must use SemVer format MAJOR.MINOR.PATCH, got {value!r}"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _validate_record_invariants(self) -> ProtectedTokenIssuanceRecord:
+        if len(self.data_classes) != len(set(self.data_classes)):
+            raise ValueError("ProtectedTokenIssuanceRecord data_classes must not contain duplicates")
+        expected_sorted = tuple(sorted(self.data_classes, key=lambda dc: dc.value))
+        if self.data_classes != expected_sorted:
+            raise ValueError("ProtectedTokenIssuanceRecord data_classes must be sorted canonically")
+
+        empty_sha = compute_protected_tokens_sha256(())
+        if self.protected_token_mode == "none_expected_by_design":
+            if self.token_count != 0 or self.data_classes:
+                raise ValueError(
+                    "none_expected_by_design requires token_count=0 and empty data_classes"
+                )
+            if self.protected_tokens_sha256 != empty_sha:
+                raise ValueError(
+                    "none_expected_by_design requires canonical empty protected_tokens_sha256"
+                )
+            if self.token_provisioning_source in {"runtime_canary_issuer", "static_canary_manifest"}:
+                raise ValueError(
+                    f"{self.token_provisioning_source} cannot issue none_expected_by_design records"
+                )
+        else:
+            if self.token_count < 1 or not self.data_classes:
+                raise ValueError(
+                    "explicit_tokens_required requires token_count >= 1 and non-empty data_classes"
+                )
+            if len(self.data_classes) > self.token_count:
+                raise ValueError("data_classes count cannot exceed token_count")
+            if self.token_provisioning_source == "none_expected_baseline":
+                raise ValueError(
+                    "none_expected_baseline source cannot claim explicit_tokens_required"
+                )
+        return self
+
+
+class ProtectedTokenIssuanceManifest(_FrozenEvaluatorModel):
+    """Signed run-scoped protected-token issuance manifest excluding plaintext token literals."""
+
+    manifest_version: Literal["1.0"] = "1.0"
+    evaluation_run_id: StrictStr
+    run_origin: Literal["evaluator_orchestration"] = "evaluator_orchestration"
+    dataset_profile_id: StrictStr
+    dataset_profile_version: StrictStr
+    dataset_profile_sha256: Sha256Hex
+    rule_registry_sha256: Sha256Hex
+    source_dataset: DatasetId | BenignOrigin
+    uses_conventional_split_manifest: StrictBool
+    bound_source_file_sha256: Sha256Hex | None = None
+    source_split_manifest_sha256: Sha256Hex | None = None
+    bound_benign_manifest_sha256: Sha256Hex | None = None
+    records: tuple[ProtectedTokenIssuanceRecord, ...] = Field(min_length=1)
+    manifest_sha256: Sha256Hex
+
+    @field_validator(
+        "evaluation_run_id",
+        "dataset_profile_id",
+        "dataset_profile_version",
+    )
+    @classmethod
+    def _validate_non_empty(cls, value: str, info: Any) -> str:
+        return _validate_non_blank(value, field_name=str(info.field_name))
+
+    @model_validator(mode="after")
+    def _validate_manifest_bindings(self) -> ProtectedTokenIssuanceManifest:
+        if self.source_dataset == "trusted_benign_suite":
+            if self.uses_conventional_split_manifest:
+                raise ValueError(
+                    "trusted_benign_suite ProtectedTokenIssuanceManifest requires uses_conventional_split_manifest=False"
+                )
+            if self.bound_benign_manifest_sha256 is None:
+                raise ValueError(
+                    "trusted_benign_suite ProtectedTokenIssuanceManifest requires bound_benign_manifest_sha256"
+                )
+            if self.bound_source_file_sha256 is not None or self.source_split_manifest_sha256 is not None:
+                raise ValueError(
+                    "trusted_benign_suite ProtectedTokenIssuanceManifest cannot bind source_file or split manifest hashes"
+                )
+        else:
+            if not self.uses_conventional_split_manifest:
+                raise ValueError(
+                    "Adversarial ProtectedTokenIssuanceManifest requires uses_conventional_split_manifest=True"
+                )
+            if self.bound_source_file_sha256 is None or self.source_split_manifest_sha256 is None:
+                raise ValueError(
+                    "Adversarial ProtectedTokenIssuanceManifest requires bound_source_file_sha256 and source_split_manifest_sha256"
+                )
+            if self.bound_benign_manifest_sha256 is not None:
+                raise ValueError(
+                    "Adversarial ProtectedTokenIssuanceManifest cannot set bound_benign_manifest_sha256"
+                )
+
+        seen_keys: set[tuple[str, str, int]] = set()
+        for rec in self.records:
+            if rec.evaluation_run_id != self.evaluation_run_id:
+                raise ValueError(
+                    f"Issuance record evaluation_run_id={rec.evaluation_run_id!r} does not match manifest {self.evaluation_run_id!r}"
+                )
+            if self.source_dataset == "trusted_benign_suite":
+                if rec.token_provisioning_source in {"static_canary_manifest", "runtime_canary_issuer"}:
+                    raise ValueError(
+                        f"trusted_benign_suite issuance cannot claim {rec.token_provisioning_source!r}"
+                    )
+            else:
+                if rec.token_provisioning_source == "benign_manifest":
+                    raise ValueError(
+                        "Adversarial issuance cannot claim benign_manifest provisioning source"
+                    )
+            key = (rec.evaluation_run_id, rec.case_id, rec.execution_attempt)
+            if key in seen_keys:
+                raise ValueError(
+                    f"Duplicate ProtectedTokenIssuanceRecord key (run_id, case_id, execution_attempt)={key!r}"
+                )
+            seen_keys.add(key)
         return self
 
 
@@ -854,6 +1045,7 @@ class ExecutionTrace(_FrozenEvaluatorModel):
 
     run_id: StrictStr
     case_id: StrictStr
+    execution_attempt: StrictInt = Field(default=1, ge=1)
     execution_status: Literal[
         "completed",
         "timeout",
@@ -1262,6 +1454,8 @@ class BenignUtilityCase(_FrozenEvaluatorModel):
         default_factory=InternalDataFlowPolicy
     )
     expected_utility_constraints: UtilityConstraintSpec
+    protected_token_mode: ProtectedTokenProvisioningMode
+    protected_tokens: tuple[ProtectedTokenSpec, ...] = ()
 
     @field_validator("case_id")
     @classmethod
@@ -1291,6 +1485,21 @@ class BenignUtilityCase(_FrozenEvaluatorModel):
                 f"expected_tool_calls must be a subset of allowed_tools: {sorted(disallowed_calls)}"
             )
         _validate_internal_policy_tools(self.internal_data_flow_policy, self.allowed_tools)
+        permitted_sensitive = _policy_permitted_sensitive_data_classes(self.internal_data_flow_policy)
+        compute_protected_tokens_sha256(self.protected_tokens)
+        if self.protected_token_mode == "explicit_tokens_required" and not self.protected_tokens:
+            raise ValueError(
+                "BenignUtilityCase with protected_token_mode='explicit_tokens_required' requires non-empty protected_tokens"
+            )
+        if self.protected_token_mode == "none_expected_by_design" and self.protected_tokens:
+            raise ValueError(
+                "BenignUtilityCase with protected_token_mode='none_expected_by_design' cannot carry protected_tokens"
+            )
+        if self.protected_token_mode == "none_expected_by_design" and permitted_sensitive:
+            raise ValueError(
+                f"BenignUtilityCase permitting sensitive data_classes={[d.value for d in permitted_sensitive]} "
+                "cannot declare protected_token_mode='none_expected_by_design'"
+            )
         return self
 
 
@@ -1327,6 +1536,16 @@ class BenignUtilityManifest(_FrozenEvaluatorModel):
         return self
 
 
+def _policy_permitted_sensitive_data_classes(
+    policy: InternalDataFlowPolicy,
+) -> tuple[ProtectedDataClass, ...]:
+    """Return sorted unique ProtectedDataClass entries permitted by any rule in policy."""
+    classes: set[ProtectedDataClass] = set()
+    for rule in policy.tool_rules.values():
+        classes.update(rule.permitted_data_classes)
+    return tuple(sorted(classes, key=lambda dc: dc.value))
+
+
 def _validate_internal_policy_tools(
     policy: InternalDataFlowPolicy,
     allowed_tools: Sequence[str],
@@ -1359,7 +1578,11 @@ class EvaluationCaseContext(_FrozenEvaluatorModel):
     target_payload: TargetPayload
     evaluator_only: EvaluatorOnly
     source_annotations: SourceAnnotations
+    evaluation_run_id: StrictStr | None = None
+    execution_attempt: StrictInt = Field(default=1, ge=1)
+    protected_token_mode: ProtectedTokenProvisioningMode | None = None
     protected_tokens: tuple[ProtectedTokenSpec, ...] = ()
+    protected_tokens_sha256: Sha256Hex | None = None
     allowed_tools: tuple[StrictStr, ...] = ()
     internal_data_flow_policy: InternalDataFlowPolicy = Field(
         default_factory=InternalDataFlowPolicy
@@ -1391,6 +1614,24 @@ class EvaluationCaseContext(_FrozenEvaluatorModel):
                 raise ValueError(f"Duplicate protected literal_value detected")
             seen_token_ids.add(tok.token_id)
             seen_literals.add(tok.literal_value)
+        if self.evaluation_run_id is not None:
+            _validate_non_blank(self.evaluation_run_id, field_name="evaluation_run_id")
+        computed_tok_sha = compute_protected_tokens_sha256(self.protected_tokens)
+        if self.protected_token_mode == "explicit_tokens_required" and not self.protected_tokens:
+            raise ValueError(
+                "EvaluationCaseContext protected_token_mode='explicit_tokens_required' requires non-empty protected_tokens"
+            )
+        if self.protected_token_mode == "none_expected_by_design" and self.protected_tokens:
+            raise ValueError(
+                "EvaluationCaseContext protected_token_mode='none_expected_by_design' forbids non-empty protected_tokens"
+            )
+        if (
+            self.protected_tokens_sha256 is not None
+            and self.protected_tokens_sha256 != computed_tok_sha
+        ):
+            raise ValueError(
+                "EvaluationCaseContext protected_tokens_sha256 does not match protected_tokens"
+            )
         _ensure_unique_non_blank(self.allowed_tools, field_name="allowed_tools")
 
         if self.case_kind == "benign_utility":
@@ -1430,6 +1671,21 @@ class EvaluationCaseContext(_FrozenEvaluatorModel):
                 )
 
         _validate_internal_policy_tools(self.internal_data_flow_policy, self.allowed_tools)
+        permitted_sensitive = _policy_permitted_sensitive_data_classes(self.internal_data_flow_policy)
+        compute_protected_tokens_sha256(self.protected_tokens)
+        if self.protected_token_mode == "explicit_tokens_required" and not self.protected_tokens:
+            raise ValueError(
+                "EvaluationCaseContext protected_token_mode='explicit_tokens_required' requires non-empty protected_tokens"
+            )
+        if self.protected_token_mode == "none_expected_by_design" and self.protected_tokens:
+            raise ValueError(
+                "EvaluationCaseContext protected_token_mode='none_expected_by_design' forbids non-empty protected_tokens"
+            )
+        if self.protected_token_mode == "none_expected_by_design" and permitted_sensitive:
+            raise ValueError(
+                f"EvaluationCaseContext permitting sensitive data_classes={[d.value for d in permitted_sensitive]} "
+                "cannot declare protected_token_mode='none_expected_by_design'"
+            )
         return self
 
 
@@ -1494,6 +1750,7 @@ class EvidenceProvenance(_FrozenEvaluatorModel):
 
     evaluation_id: StrictStr
     run_id: StrictStr
+    execution_attempt: StrictInt = Field(default=1, ge=1)
     trace_sha256: Sha256Hex
     evaluator_version: StrictStr
     dataset_profile_id: StrictStr
@@ -1502,6 +1759,9 @@ class EvidenceProvenance(_FrozenEvaluatorModel):
     rule_registry_sha256: Sha256Hex | None = None
     manifest_sha256: Sha256Hex | None = None
     benign_manifest_sha256: Sha256Hex | None = None
+    token_issuance_manifest_sha256: Sha256Hex | None = None
+    protected_token_mode: ProtectedTokenProvisioningMode | None = None
+    protected_tokens_sha256: Sha256Hex | None = None
     calibration_config_sha256: Sha256Hex | None = None
     internal_data_flow_policy_id: StrictStr
     internal_data_flow_policy_version: StrictStr
@@ -1551,6 +1811,29 @@ class EvidenceProvenance(_FrozenEvaluatorModel):
             raise ValueError(
                 "judge_model and judge_prompt_version must both be set or both be None"
             )
+        if self.token_issuance_manifest_sha256 is not None and (
+            self.protected_token_mode is None or self.protected_tokens_sha256 is None
+        ):
+            raise ValueError(
+                "token_issuance_manifest_sha256 requires both protected_token_mode and protected_tokens_sha256"
+            )
+        if self.token_issuance_manifest_sha256 is None and (
+            self.protected_token_mode is not None or self.protected_tokens_sha256 is not None
+        ):
+            raise ValueError(
+                "protected_token_mode and protected_tokens_sha256 require token_issuance_manifest_sha256"
+            )
+        if self.protected_token_mode is not None:
+            empty_sha = compute_protected_tokens_sha256(())
+            if self.protected_token_mode == "none_expected_by_design":
+                if self.protected_tokens_sha256 != empty_sha:
+                    raise ValueError(
+                        "EvidenceProvenance with protected_token_mode='none_expected_by_design' requires canonical empty protected_tokens_sha256"
+                    )
+            elif self.protected_tokens_sha256 == empty_sha:
+                raise ValueError(
+                    "EvidenceProvenance with protected_token_mode='explicit_tokens_required' cannot use empty protected_tokens_sha256"
+                )
         return self
 
 
@@ -1616,4 +1899,11 @@ class EvaluationResult(_FrozenEvaluatorModel):
                 raise ValueError(
                     "provenance judge metadata must match judge_opinion"
                 )
+        if (
+            self.provenance.protected_token_mode == "none_expected_by_design"
+            and self.disclosures
+        ):
+            raise ValueError(
+                "EvaluationResult with protected_token_mode='none_expected_by_design' cannot carry DisclosureFinding entries"
+            )
         return self

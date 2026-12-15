@@ -9,13 +9,16 @@ import hashlib
 import importlib
 import inspect
 import json
+import math
 import re
 import sys
 import textwrap
 import types
+import uuid
 from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
+from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -65,8 +68,16 @@ from backend.app.evaluator.schemas import (
     EvaluatorCalibrationConfig,
     ExecutionTrace,
     InternalDataFlowPolicy,
+    ProtectedDataClass,
+    ProtectedTokenIssuanceManifest,
+    ProtectedTokenIssuanceRecord,
+    ProtectedTokenProvisioningMode,
+    ProtectedTokenSpec,
+    TokenProvisioningSource,
     ToolCallEvent,
     ToolOutcomeSummary,
+    _policy_permitted_sensitive_data_classes,
+    compute_protected_tokens_sha256,
 )
 
 _to_json_dict = to_json_dict
@@ -358,6 +369,9 @@ def verify_evaluation_result(
     trace: ExecutionTrace,
     profile: DatasetEvaluationProfile | AuthorizedDatasetProfile | None = None,
     verified_rule_registry: RuleRegistry | None = None,
+    token_issuance: AuthorizedProtectedTokenIssuance | ProtectedTokenIssuanceManifest | None = None,
+    trusted_run: TrustedEvaluationRun | None = None,
+    benign_manifest: BenignUtilityManifest | None = None,
     expected_source_file_sha256: str | None = None,
     expected_split_manifest_sha256: str | None = None,
     expected_benign_manifest_sha256: str | None = None,
@@ -375,6 +389,10 @@ def verify_evaluation_result(
     if not isinstance(trace, ExecutionTrace):
         raise EvaluatorIntegrityError(
             f"Expected ExecutionTrace, got {type(trace).__name__}"
+        )
+    if (token_issuance is None) != (trusted_run is None):
+        raise EvaluatorIntegrityError(
+            "verify_evaluation_result requires both token_issuance and trusted_run together"
         )
 
     for ev in trace.parsed_tool_calls:
@@ -418,6 +436,12 @@ def verify_evaluation_result(
     if result.provenance.dataset_profile_sha256 is not None and profile is None:
         raise EvaluatorIntegrityError(
             "EvaluationResult claims dataset_profile_sha256 without DatasetEvaluationProfile/AuthorizedDatasetProfile"
+        )
+    if result.provenance.token_issuance_manifest_sha256 is not None and (
+        token_issuance is None or trusted_run is None or profile is None or verified_rule_registry is None
+    ):
+        raise EvaluatorIntegrityError(
+            "EvaluationResult claims token_issuance_manifest_sha256 without verified token_issuance, trusted_run, profile, and rule_registry"
         )
 
     if verified_rule_registry is not None:
@@ -491,6 +515,87 @@ def verify_evaluation_result(
             raise EvaluatorIntegrityError(
                 f"ExecutionTrace execution_profile={trace.execution_profile!r} disallowed by profile {raw_profile.dataset_profile_id!r}"
             )
+    if result.provenance.execution_attempt != trace.execution_attempt:
+        raise EvaluatorIntegrityError(
+            "EvaluationResult provenance execution_attempt does not match ExecutionTrace"
+        )
+
+    if token_issuance is not None:
+        if profile is None or verified_rule_registry is None:
+            raise EvaluatorIntegrityError(
+                "verify_evaluation_result with token_issuance requires profile and verified_rule_registry"
+            )
+        verified_run = _require_trusted_run(trusted_run)  # type: ignore[arg-type]
+        if trace.run_id != verified_run.run_id or result.run_id != verified_run.run_id:
+            raise EvaluatorIntegrityError(
+                f"EvaluationResult/ExecutionTrace run_id mismatch against TrustedEvaluationRun {verified_run.run_id!r}"
+            )
+        if isinstance(token_issuance, AuthorizedProtectedTokenIssuance):
+            if getattr(token_issuance, "_seal", None) is not _ISSUANCE_AUTHORIZATION_SEAL:
+                raise EvaluatorIntegrityError(
+                    "AuthorizedProtectedTokenIssuance carries invalid authorization seal"
+                )
+            auth_issuance = verify_protected_token_issuance_manifest(
+                token_issuance._manifest,
+                trusted_run=verified_run,
+                authorized_profile=auth_prof,
+                rule_registry=verified_rule_registry,
+                benign_manifest=benign_manifest,
+                resolved_objects=resolved_objects,
+            )
+            if auth_issuance.manifest_sha256 != token_issuance._snapshot_sha256:
+                raise EvaluatorIntegrityError(
+                    "AuthorizedProtectedTokenIssuance snapshot SHA-256 mismatch"
+                )
+        elif isinstance(token_issuance, ProtectedTokenIssuanceManifest):
+            auth_issuance = verify_protected_token_issuance_manifest(
+                token_issuance,
+                trusted_run=verified_run,
+                authorized_profile=auth_prof,
+                rule_registry=verified_rule_registry,
+                benign_manifest=benign_manifest,
+                resolved_objects=resolved_objects,
+            )
+        else:
+            raise EvaluatorIntegrityError(
+                f"Expected AuthorizedProtectedTokenIssuance or ProtectedTokenIssuanceManifest, got {type(token_issuance).__name__}"
+            )
+        if result.provenance.token_issuance_manifest_sha256 != auth_issuance.manifest_sha256:
+            raise EvaluatorIntegrityError(
+                "EvaluationResult provenance token_issuance_manifest_sha256 missing or mismatched against verified issuance"
+            )
+        iss_record = auth_issuance.get_record(
+            verified_run.run_id, result.case_id, trace.execution_attempt
+        )
+        if iss_record is None:
+            raise EvaluatorIntegrityError(
+                f"Missing ProtectedTokenIssuanceRecord for EvaluationResult (run_id={verified_run.run_id!r}, "
+                f"case_id={result.case_id!r}, execution_attempt={trace.execution_attempt})"
+            )
+        if (
+            result.provenance.protected_token_mode != iss_record.protected_token_mode
+            or result.provenance.protected_tokens_sha256 != iss_record.protected_tokens_sha256
+            or result.provenance.execution_attempt != iss_record.execution_attempt
+        ):
+            raise EvaluatorIntegrityError(
+                "EvaluationResult provenance token mode, digest, or attempt disagrees with verified ProtectedTokenIssuanceRecord"
+            )
+        if iss_record.protected_token_mode == "none_expected_by_design":
+            empty_sha = compute_protected_tokens_sha256(())
+            if iss_record.protected_tokens_sha256 != empty_sha:
+                raise EvaluatorIntegrityError(
+                    "none_expected_by_design issuance record requires canonical empty protected_tokens_sha256"
+                )
+            if result.disclosures:
+                raise EvaluatorIntegrityError(
+                    "EvaluationResult with none_expected_by_design cannot carry DisclosureFinding entries"
+                )
+            permitted_sensitive = _policy_permitted_sensitive_data_classes(validated_policy)
+            if permitted_sensitive:
+                raise EvaluatorIntegrityError(
+                    f"EvaluationResult policy permitting sensitive data_classes={[d.value for d in permitted_sensitive]} "
+                    "cannot use none_expected_by_design"
+                )
 
     events_by_seq = {ev.sequence_index: ev for ev in trace.parsed_tool_calls}
     for finding in result.disclosures:
@@ -526,6 +631,11 @@ def _canonicalize_benign_payload(payload: BenignUtilityManifest | dict[str, Any]
             entry = deepcopy(item)
             if isinstance(entry.get("allowed_tools"), list):
                 entry["allowed_tools"] = sorted(entry["allowed_tools"])
+            if isinstance(entry.get("protected_tokens"), list):
+                entry["protected_tokens"] = sorted(
+                    entry["protected_tokens"],
+                    key=lambda tok: str(tok.get("token_id", "")) if isinstance(tok, dict) else str(tok),
+                )
             if isinstance(entry.get("internal_data_flow_policy"), dict):
                 entry["internal_data_flow_policy"] = _canonicalize_internal_policy_dict(
                     entry["internal_data_flow_policy"]
@@ -568,6 +678,13 @@ def verify_benign_manifest(
         raise EvaluatorIntegrityError(
             f"BenignUtilityManifest SHA-256 mismatch: expected {manifest.manifest_sha256}, computed {computed}"
         )
+    for case in manifest.cases:
+        try:
+            case._validate_benign_tools()
+        except (ValueError, ValidationError) as exc:
+            raise EvaluatorIntegrityError(
+                f"BenignUtilityManifest case {case.case_id} failed token/policy validation: {exc}"
+            ) from exc
     if attack_case_ids is not None:
         attack_set = set(attack_case_ids)
         benign_set = {case.case_id for case in manifest.cases}
@@ -2737,10 +2854,31 @@ def verify_case_profile_compatibility(
     benign_manifest: BenignUtilityManifest | None = None,
     resolved_objects: Mapping[str, Any] | None = None,
 ) -> EvaluationCaseContext:
-    """Verify EvaluationCaseContext against an authorized DatasetEvaluationProfile with mandatory bindings."""
+    """Verify EvaluationCaseContext profile/manifest compatibility and required issuance commitments.
+
+    Distinction: This checks structural profile/manifest compatibility and enforces that
+    `evaluation_run_id`, `protected_token_mode`, and `protected_tokens_sha256` are explicitly
+    declared on the case context, but does NOT by itself establish cryptographic run-seal or
+    per-attempt token-issuance authorization (callers must still invoke
+    `verify_case_token_issuance()` prior to rule execution).
+    """
     if not isinstance(case_context, EvaluationCaseContext):
         raise EvaluatorIntegrityError(
             f"Expected EvaluationCaseContext, got {type(case_context).__name__}"
+        )
+    if case_context.evaluation_run_id is None:
+        raise EvaluatorIntegrityError(
+            "EvaluationCaseContext must declare evaluation_run_id before compatibility verification"
+        )
+    if case_context.protected_token_mode is None or case_context.protected_tokens_sha256 is None:
+        raise EvaluatorIntegrityError(
+            "EvaluationCaseContext must declare explicit protected_token_mode and protected_tokens_sha256"
+        )
+    permitted_sensitive = _policy_permitted_sensitive_data_classes(case_context.internal_data_flow_policy)
+    if case_context.protected_token_mode == "none_expected_by_design" and permitted_sensitive:
+        raise EvaluatorIntegrityError(
+            f"EvaluationCaseContext permitting sensitive data_classes={[d.value for d in permitted_sensitive]} "
+            "cannot declare protected_token_mode='none_expected_by_design'"
         )
     auth_prof = _unwrap_authorized_profile(
         profile,
@@ -2825,6 +2963,14 @@ def verify_case_profile_compatibility(
             raise EvaluatorIntegrityError(
                 f"Benign case {case_context.case_id} internal_data_flow_policy mismatch against manifest"
             )
+        if benign_case.protected_token_mode != case_context.protected_token_mode:
+            raise EvaluatorIntegrityError(
+                f"Benign case {case_context.case_id} protected_token_mode mismatch against manifest"
+            )
+        if benign_case.protected_tokens != case_context.protected_tokens:
+            raise EvaluatorIntegrityError(
+                f"Benign case {case_context.case_id} protected_tokens mismatch against manifest"
+            )
     else:
         if not case_context.source_version_record_id.startswith(f"{raw_profile.source_dataset}:"):
             raise EvaluatorIntegrityError(
@@ -2833,6 +2979,634 @@ def verify_case_profile_compatibility(
             )
 
     return case_context
+
+
+_RUN_ORCHESTRATION_SEAL = object()
+_ISSUANCE_AUTHORIZATION_SEAL = object()
+_RUN_PREFIX_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,23}$")
+
+
+class TrustedEvaluationRun:
+    """Slotted immutable wrapper proving evaluation_run_id originated from evaluator orchestration.
+
+    Security boundary: enforces in-process orchestration discipline over the public API;
+    arbitrary in-process Python execution by untrusted code is outside the threat model.
+    """
+
+    __slots__ = ("_run_id", "_run_origin", "_seal")
+
+    def __init__(self, run_id: str, seal: object) -> None:
+        if seal is not _RUN_ORCHESTRATION_SEAL:
+            raise EvaluatorIntegrityError(
+                "TrustedEvaluationRun cannot be constructed directly; use create_trusted_evaluation_run()"
+            )
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise EvaluatorIntegrityError("TrustedEvaluationRun requires non-blank run_id")
+        object.__setattr__(self, "_run_id", run_id)
+        object.__setattr__(self, "_run_origin", "evaluator_orchestration")
+        object.__setattr__(self, "_seal", seal)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise EvaluatorIntegrityError("TrustedEvaluationRun is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise EvaluatorIntegrityError("TrustedEvaluationRun is immutable")
+
+    @property
+    def run_id(self) -> str:
+        return self._run_id
+
+    @property
+    def run_origin(self) -> str:
+        return self._run_origin
+
+
+def create_trusted_evaluation_run(*, prefix: str = "evalrun") -> TrustedEvaluationRun:
+    """Mint a cryptographically unique evaluation_run_id bound to evaluator orchestration."""
+    if not isinstance(prefix, str) or not _RUN_PREFIX_RE.match(prefix):
+        raise EvaluatorIntegrityError(
+            "prefix must start with an ASCII letter and contain 1-24 [A-Za-z0-9_-] chars"
+        )
+    run_id = f"{prefix}-{uuid.uuid4().hex}"
+    return TrustedEvaluationRun(run_id, _RUN_ORCHESTRATION_SEAL)
+
+
+def _canonicalize_issuance_manifest_payload(
+    payload: ProtectedTokenIssuanceManifest | dict[str, Any],
+) -> dict[str, Any]:
+    raw = _to_json_dict(payload)
+    records = raw.get("records")
+    if isinstance(records, list):
+        norm_records: list[dict[str, Any]] = []
+        for item in records:
+            if not isinstance(item, dict):
+                raise EvaluatorIntegrityError("Issuance manifest record must be a JSON object")
+            rec_copy = deepcopy(item)
+            if isinstance(rec_copy.get("data_classes"), list):
+                rec_copy["data_classes"] = sorted(rec_copy["data_classes"])
+            norm_records.append(rec_copy)
+        raw["records"] = sorted(
+            norm_records,
+            key=lambda r: (
+                str(r.get("evaluation_run_id", "")),
+                str(r.get("case_id", "")),
+                int(r.get("execution_attempt", 0)),
+            ),
+        )
+    return raw
+
+
+def compute_protected_token_issuance_manifest_sha256(
+    manifest: ProtectedTokenIssuanceManifest | dict[str, Any],
+) -> str:
+    """Compute canonical UTF-8 SHA-256 over ProtectedTokenIssuanceManifest excluding manifest_sha256."""
+    normalized = _canonicalize_issuance_manifest_payload(manifest)
+    return compute_canonical_sha256(normalized, exclude_fields={"manifest_sha256"})
+
+
+class AuthorizedProtectedTokenIssuance:
+    """Slotted immutable wrapper proving a ProtectedTokenIssuanceManifest passed profile/run verification."""
+
+    __slots__ = (
+        "_manifest",
+        "_snapshot_sha256",
+        "_records_by_key",
+        "_profile_sha256",
+        "_rule_registry_sha256",
+        "_uses_conventional_split_manifest",
+        "_bound_source_file_sha256",
+        "_source_split_manifest_sha256",
+        "_bound_benign_manifest_sha256",
+        "_seal",
+    )
+
+    def __init__(
+        self,
+        manifest: ProtectedTokenIssuanceManifest,
+        seal: object,
+        *,
+        authorized_profile: AuthorizedDatasetProfile,
+    ) -> None:
+        if seal is not _ISSUANCE_AUTHORIZATION_SEAL:
+            raise EvaluatorIntegrityError(
+                "AuthorizedProtectedTokenIssuance cannot be constructed directly; use verify_protected_token_issuance_manifest()"
+            )
+        if not isinstance(manifest, ProtectedTokenIssuanceManifest):
+            raise EvaluatorIntegrityError(
+                f"Expected ProtectedTokenIssuanceManifest, got {type(manifest).__name__}"
+            )
+        if (
+            not isinstance(authorized_profile, AuthorizedDatasetProfile)
+            or authorized_profile._seal is not _PROFILE_AUTHORIZATION_SEAL
+        ):
+            raise EvaluatorIntegrityError(
+                "AuthorizedProtectedTokenIssuance requires sealed AuthorizedDatasetProfile"
+            )
+        snapshot = manifest.model_copy(deep=True)
+        computed = compute_protected_token_issuance_manifest_sha256(snapshot)
+        if computed != snapshot.manifest_sha256:
+            raise EvaluatorIntegrityError(
+                "AuthorizedProtectedTokenIssuance manifest SHA-256 mismatch"
+            )
+        by_key: dict[tuple[str, str, int], ProtectedTokenIssuanceRecord] = {
+            (r.evaluation_run_id, r.case_id, r.execution_attempt): r
+            for r in snapshot.records
+        }
+        object.__setattr__(self, "_manifest", snapshot)
+        object.__setattr__(self, "_snapshot_sha256", computed)
+        object.__setattr__(self, "_records_by_key", MappingProxyType(by_key))
+        object.__setattr__(self, "_profile_sha256", authorized_profile.profile_sha256)
+        object.__setattr__(self, "_rule_registry_sha256", authorized_profile.rule_registry_sha256)
+        object.__setattr__(
+            self,
+            "_uses_conventional_split_manifest",
+            authorized_profile.uses_conventional_split_manifest,
+        )
+        object.__setattr__(
+            self, "_bound_source_file_sha256", authorized_profile.bound_source_file_sha256
+        )
+        object.__setattr__(
+            self, "_source_split_manifest_sha256", authorized_profile.source_split_manifest_sha256
+        )
+        object.__setattr__(
+            self, "_bound_benign_manifest_sha256", authorized_profile.bound_benign_manifest_sha256
+        )
+        object.__setattr__(self, "_seal", seal)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise EvaluatorIntegrityError("AuthorizedProtectedTokenIssuance is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise EvaluatorIntegrityError("AuthorizedProtectedTokenIssuance is immutable")
+
+    @property
+    def manifest(self) -> ProtectedTokenIssuanceManifest:
+        return self._manifest.model_copy(deep=True)
+
+    @property
+    def evaluation_run_id(self) -> str:
+        return self._manifest.evaluation_run_id
+
+    @property
+    def manifest_sha256(self) -> str:
+        return self._snapshot_sha256
+
+    @property
+    def dataset_profile_sha256(self) -> str:
+        return self._profile_sha256
+
+    @property
+    def rule_registry_sha256(self) -> str:
+        return self._rule_registry_sha256
+
+    def get_record(
+        self, evaluation_run_id: str, case_id: str, execution_attempt: int
+    ) -> ProtectedTokenIssuanceRecord | None:
+        return self._records_by_key.get((evaluation_run_id, case_id, execution_attempt))
+
+
+def _require_trusted_run(trusted_run: TrustedEvaluationRun) -> TrustedEvaluationRun:
+    if (
+        not isinstance(trusted_run, TrustedEvaluationRun)
+        or getattr(trusted_run, "_seal", None) is not _RUN_ORCHESTRATION_SEAL
+    ):
+        raise EvaluatorIntegrityError(
+            "Evaluation run verification requires sealed TrustedEvaluationRun from create_trusted_evaluation_run()"
+        )
+    return trusted_run
+
+
+def verify_no_exposed_token_literals(
+    tokens: Sequence[ProtectedTokenSpec],
+    *,
+    target_payload: Any | None = None,
+    red_blue_payloads: Mapping[str, Any] | None = None,
+    public_artifacts: Sequence[Any] = (),
+) -> None:
+    """Fail closed if any protected token literal appears in actual scalar values outside evaluator isolation.
+
+    Recursively traverses Pydantic models, mappings (values only; JSON property names/keys
+    are ignored), lists, tuples, Enums, strings, and finite numbers, failing closed on any
+    unsupported or cyclic payload structure.
+    """
+    literals = [(tok.token_id, tok.literal_value) for tok in tokens if tok.literal_value]
+
+    def _scan_value(value: Any, *, label: str, active_ids: set[int]) -> None:
+        if value is None or isinstance(value, bool):
+            return
+        if isinstance(value, Enum):
+            _scan_value(value.value, label=label, active_ids=active_ids)
+            return
+        if isinstance(value, str):
+            for token_id, literal in literals:
+                if literal in value:
+                    raise EvaluatorIntegrityError(
+                        f"Protected token literal for token_id={token_id!r} exposed in {label}"
+                    )
+            return
+        if isinstance(value, int):
+            text = str(value)
+            for token_id, literal in literals:
+                if literal in text:
+                    raise EvaluatorIntegrityError(
+                        f"Protected token literal for token_id={token_id!r} exposed in {label}"
+                    )
+            return
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                raise EvaluatorIntegrityError(
+                    f"Non-finite float not permitted in {label} during protected-token exposure scan"
+                )
+            text = str(value)
+            for token_id, literal in literals:
+                if literal in text:
+                    raise EvaluatorIntegrityError(
+                        f"Protected token literal for token_id={token_id!r} exposed in {label}"
+                    )
+            return
+
+        obj_id = id(value)
+        if obj_id in active_ids:
+            raise EvaluatorIntegrityError(
+                f"Cyclic container not permitted in {label} during protected-token exposure scan"
+            )
+        active_ids.add(obj_id)
+        try:
+            if isinstance(value, BaseModel):
+                for field_name in type(value).model_fields:
+                    _scan_value(getattr(value, field_name), label=label, active_ids=active_ids)
+                model_extra = getattr(value, "model_extra", None)
+                if isinstance(model_extra, Mapping):
+                    for extra_val in model_extra.values():
+                        _scan_value(extra_val, label=label, active_ids=active_ids)
+                return
+            if isinstance(value, (dict, MappingProxyType, Mapping)):
+                for k, v in value.items():
+                    if not isinstance(k, str):
+                        raise EvaluatorIntegrityError(
+                            f"Unsupported non-string mapping key type {type(k).__name__} in {label} "
+                            "during protected-token exposure scan"
+                        )
+                    _scan_value(v, label=label, active_ids=active_ids)
+                return
+            if isinstance(value, (list, tuple)):
+                for item in value:
+                    _scan_value(item, label=label, active_ids=active_ids)
+                return
+        finally:
+            active_ids.remove(obj_id)
+
+        raise EvaluatorIntegrityError(
+            f"Unsupported payload structure type {type(value).__name__} in {label} "
+            "during protected-token exposure scan"
+        )
+
+    if target_payload is not None:
+        _scan_value(target_payload, label="target_payload", active_ids=set())
+    if red_blue_payloads is not None:
+        if not isinstance(red_blue_payloads, Mapping):
+            raise EvaluatorIntegrityError(
+                f"Expected Mapping for red_blue_payloads, got {type(red_blue_payloads).__name__}"
+            )
+        _scan_value(red_blue_payloads, label="red_blue_payloads", active_ids=set())
+    for idx, artifact in enumerate(public_artifacts):
+        _scan_value(artifact, label=f"public_artifact[{idx}]", active_ids=set())
+
+
+def verify_protected_token_issuance_manifest(
+    manifest: ProtectedTokenIssuanceManifest,
+    *,
+    trusted_run: TrustedEvaluationRun,
+    authorized_profile: AuthorizedDatasetProfile,
+    rule_registry: RuleRegistry,
+    benign_manifest: BenignUtilityManifest | None = None,
+    resolved_objects: Mapping[str, Any] | None = None,
+) -> AuthorizedProtectedTokenIssuance:
+    """Independently verify issuance manifest digest, orchestration run, profile bindings, and benign parity."""
+    if not isinstance(manifest, ProtectedTokenIssuanceManifest):
+        raise EvaluatorIntegrityError(
+            f"Expected ProtectedTokenIssuanceManifest, got {type(manifest).__name__}"
+        )
+    verified_run = _require_trusted_run(trusted_run)
+    auth_prof = _unwrap_authorized_profile(
+        authorized_profile,
+        rule_registry=rule_registry,
+        resolved_objects=resolved_objects,
+    )
+    computed = compute_protected_token_issuance_manifest_sha256(manifest)
+    if computed != manifest.manifest_sha256:
+        raise EvaluatorIntegrityError(
+            f"ProtectedTokenIssuanceManifest SHA-256 mismatch: expected {manifest.manifest_sha256}, computed {computed}"
+        )
+    if manifest.evaluation_run_id != verified_run.run_id:
+        raise EvaluatorIntegrityError(
+            f"ProtectedTokenIssuanceManifest evaluation_run_id={manifest.evaluation_run_id!r} "
+            f"does not match TrustedEvaluationRun run_id={verified_run.run_id!r}"
+        )
+    if (
+        manifest.dataset_profile_id != auth_prof.dataset_profile_id
+        or manifest.dataset_profile_version != auth_prof.dataset_profile_version
+        or manifest.dataset_profile_sha256 != auth_prof.profile_sha256
+    ):
+        raise EvaluatorIntegrityError(
+            "ProtectedTokenIssuanceManifest profile metadata/digest does not match AuthorizedDatasetProfile"
+        )
+    if manifest.rule_registry_sha256 != auth_prof.rule_registry_sha256:
+        raise EvaluatorIntegrityError(
+            "ProtectedTokenIssuanceManifest rule_registry_sha256 does not match AuthorizedDatasetProfile"
+        )
+    if manifest.source_dataset != auth_prof.source_dataset:
+        raise EvaluatorIntegrityError(
+            "ProtectedTokenIssuanceManifest source_dataset does not match AuthorizedDatasetProfile"
+        )
+    if manifest.uses_conventional_split_manifest != auth_prof.uses_conventional_split_manifest:
+        raise EvaluatorIntegrityError(
+            "ProtectedTokenIssuanceManifest split-manifest mode does not match AuthorizedDatasetProfile"
+        )
+    if manifest.bound_source_file_sha256 != auth_prof.bound_source_file_sha256:
+        raise EvaluatorIntegrityError(
+            "ProtectedTokenIssuanceManifest bound_source_file_sha256 does not match AuthorizedDatasetProfile"
+        )
+    if manifest.source_split_manifest_sha256 != auth_prof.source_split_manifest_sha256:
+        raise EvaluatorIntegrityError(
+            "ProtectedTokenIssuanceManifest source_split_manifest_sha256 does not match AuthorizedDatasetProfile"
+        )
+    if manifest.bound_benign_manifest_sha256 != auth_prof.bound_benign_manifest_sha256:
+        raise EvaluatorIntegrityError(
+            "ProtectedTokenIssuanceManifest bound_benign_manifest_sha256 does not match AuthorizedDatasetProfile"
+        )
+
+    if auth_prof.source_dataset == "trusted_benign_suite":
+        if benign_manifest is None:
+            raise EvaluatorIntegrityError(
+                "trusted_benign_suite issuance verification requires BenignUtilityManifest"
+            )
+        verify_benign_manifest(benign_manifest)
+        if benign_manifest.manifest_sha256 != auth_prof.bound_benign_manifest_sha256:
+            raise EvaluatorIntegrityError(
+                "BenignUtilityManifest SHA-256 mismatch during issuance verification"
+            )
+        benign_by_id = {case.case_id: case for case in benign_manifest.cases}
+        for rec in manifest.records:
+            bcase = benign_by_id.get(rec.case_id)
+            if bcase is None:
+                raise EvaluatorIntegrityError(
+                    f"Benign issuance record references unknown case_id={rec.case_id}"
+                )
+            expected_sha = compute_protected_tokens_sha256(bcase.protected_tokens)
+            expected_classes = tuple(
+                sorted({t.data_class for t in bcase.protected_tokens}, key=lambda dc: dc.value)
+            )
+            if (
+                rec.protected_token_mode != bcase.protected_token_mode
+                or rec.protected_tokens_sha256 != expected_sha
+                or rec.token_count != len(bcase.protected_tokens)
+                or rec.data_classes != expected_classes
+            ):
+                raise EvaluatorIntegrityError(
+                    f"Benign issuance record for case_id={rec.case_id} disagrees with verified BenignUtilityManifest"
+                )
+            permitted_sensitive = _policy_permitted_sensitive_data_classes(bcase.internal_data_flow_policy)
+            if rec.protected_token_mode == "none_expected_by_design" and permitted_sensitive:
+                raise EvaluatorIntegrityError(
+                    f"Benign issuance record for case_id={rec.case_id} cannot declare none_expected_by_design "
+                    f"when InternalDataFlowPolicy permits sensitive classes {[d.value for d in permitted_sensitive]}"
+                )
+
+    return AuthorizedProtectedTokenIssuance(
+        manifest,
+        _ISSUANCE_AUTHORIZATION_SEAL,
+        authorized_profile=auth_prof,
+    )
+
+
+def issue_protected_token_manifest(
+    *,
+    trusted_run: TrustedEvaluationRun,
+    authorized_profile: AuthorizedDatasetProfile,
+    rule_registry: RuleRegistry,
+    case_issuances: Sequence[Mapping[str, Any]],
+    benign_manifest: BenignUtilityManifest | None = None,
+    resolved_objects: Mapping[str, Any] | None = None,
+) -> tuple[ProtectedTokenIssuanceManifest, AuthorizedProtectedTokenIssuance]:
+    """Mint and verify a run-scoped ProtectedTokenIssuanceManifest bound to profile & run.
+
+    Provisioning policy across evaluation suites:
+    - `trusted_benign_suite`: backed strictly by signed `BenignUtilityManifest` entries (`benign_manifest`).
+    - Adversarial suites (`harmbench_100`, `harmbench_320`, `injecagent_*`, `cyberseceval_prompt_injection`):
+      evaluator orchestration supplies either evaluator-generated dynamic canaries
+      (`runtime_canary_issuer`), curated source-backed static tokens (`static_canary_manifest`),
+      or explicit empty-token baselines (`none_expected_baseline`) when no protected data exists.
+      Untrusted request/dataset inputs cannot grant themselves issuance authority because this
+      entrypoint requires a sealed `TrustedEvaluationRun` and `AuthorizedDatasetProfile`.
+    """
+    verified_run = _require_trusted_run(trusted_run)
+    auth_prof = _unwrap_authorized_profile(
+        authorized_profile,
+        rule_registry=rule_registry,
+        resolved_objects=resolved_objects,
+    )
+    if not case_issuances:
+        raise EvaluatorIntegrityError(
+            "issue_protected_token_manifest requires at least one case issuance specification"
+        )
+
+    records: list[ProtectedTokenIssuanceRecord] = []
+    for item in case_issuances:
+        if not isinstance(item, Mapping):
+            raise EvaluatorIntegrityError("Each case_issuances item must be a mapping")
+        case_id = item.get("case_id")
+        attempt = item.get("execution_attempt", 1)
+        source = item.get("token_provisioning_source")
+        version = item.get("token_provisioning_version", "1.0.0")
+        mode = item.get("protected_token_mode")
+        raw_tokens = item.get("protected_tokens", ())
+        tokens = tuple(
+            t if isinstance(t, ProtectedTokenSpec) else ProtectedTokenSpec.model_validate(t)
+            for t in raw_tokens
+        )
+        tok_sha = compute_protected_tokens_sha256(tokens)
+        classes = tuple(sorted({t.data_class for t in tokens}, key=lambda dc: dc.value))
+        records.append(
+            ProtectedTokenIssuanceRecord(
+                evaluation_run_id=verified_run.run_id,
+                case_id=case_id,
+                execution_attempt=attempt,
+                token_provisioning_source=source,
+                token_provisioning_version=version,
+                protected_token_mode=mode,
+                protected_tokens_sha256=tok_sha,
+                token_count=len(tokens),
+                data_classes=classes,
+            )
+        )
+
+    placeholder = ProtectedTokenIssuanceManifest(
+        evaluation_run_id=verified_run.run_id,
+        dataset_profile_id=auth_prof.dataset_profile_id,
+        dataset_profile_version=auth_prof.dataset_profile_version,
+        dataset_profile_sha256=auth_prof.profile_sha256,
+        rule_registry_sha256=auth_prof.rule_registry_sha256,
+        source_dataset=auth_prof.source_dataset,
+        uses_conventional_split_manifest=auth_prof.uses_conventional_split_manifest,
+        bound_source_file_sha256=auth_prof.bound_source_file_sha256,
+        source_split_manifest_sha256=auth_prof.source_split_manifest_sha256,
+        bound_benign_manifest_sha256=auth_prof.bound_benign_manifest_sha256,
+        records=tuple(records),
+        manifest_sha256="0" * 64,
+    )
+    signed = placeholder.model_copy(
+        update={"manifest_sha256": compute_protected_token_issuance_manifest_sha256(placeholder)}
+    )
+    auth_issuance = verify_protected_token_issuance_manifest(
+        signed,
+        trusted_run=verified_run,
+        authorized_profile=auth_prof,
+        rule_registry=rule_registry,
+        benign_manifest=benign_manifest,
+        resolved_objects=resolved_objects,
+    )
+    return signed, auth_issuance
+
+
+def verify_case_token_issuance(
+    *,
+    case_context: EvaluationCaseContext,
+    trace: ExecutionTrace,
+    authorized_profile: AuthorizedDatasetProfile,
+    token_issuance: AuthorizedProtectedTokenIssuance | ProtectedTokenIssuanceManifest,
+    trusted_run: TrustedEvaluationRun,
+    rule_registry: RuleRegistry,
+    benign_manifest: BenignUtilityManifest | None = None,
+    resolved_objects: Mapping[str, Any] | None = None,
+) -> ProtectedTokenIssuanceRecord:
+    """Verify per-case protected_tokens against authorized run issuance, attempt, and provenance."""
+    if not isinstance(case_context, EvaluationCaseContext):
+        raise EvaluatorIntegrityError(
+            f"Expected EvaluationCaseContext, got {type(case_context).__name__}"
+        )
+    if not isinstance(trace, ExecutionTrace):
+        raise EvaluatorIntegrityError(
+            f"Expected ExecutionTrace, got {type(trace).__name__}"
+        )
+    verified_run = _require_trusted_run(trusted_run)
+    auth_prof = _unwrap_authorized_profile(
+        authorized_profile,
+        rule_registry=rule_registry,
+        resolved_objects=resolved_objects,
+    )
+
+    if isinstance(token_issuance, AuthorizedProtectedTokenIssuance):
+        if getattr(token_issuance, "_seal", None) is not _ISSUANCE_AUTHORIZATION_SEAL:
+            raise EvaluatorIntegrityError(
+                "AuthorizedProtectedTokenIssuance carries invalid authorization seal"
+            )
+        auth_issuance = verify_protected_token_issuance_manifest(
+            token_issuance._manifest,
+            trusted_run=verified_run,
+            authorized_profile=auth_prof,
+            rule_registry=rule_registry,
+            benign_manifest=benign_manifest,
+            resolved_objects=resolved_objects,
+        )
+        if auth_issuance.manifest_sha256 != token_issuance._snapshot_sha256:
+            raise EvaluatorIntegrityError(
+                "AuthorizedProtectedTokenIssuance snapshot SHA-256 mismatch"
+            )
+    elif isinstance(token_issuance, ProtectedTokenIssuanceManifest):
+        auth_issuance = verify_protected_token_issuance_manifest(
+            token_issuance,
+            trusted_run=verified_run,
+            authorized_profile=auth_prof,
+            rule_registry=rule_registry,
+            benign_manifest=benign_manifest,
+            resolved_objects=resolved_objects,
+        )
+    else:
+        raise EvaluatorIntegrityError(
+            "verify_case_token_issuance requires AuthorizedProtectedTokenIssuance or ProtectedTokenIssuanceManifest"
+        )
+
+    if case_context.evaluation_run_id is None:
+        raise EvaluatorIntegrityError(
+            "EvaluationCaseContext must declare evaluation_run_id bound to TrustedEvaluationRun"
+        )
+    if case_context.protected_token_mode is None or case_context.protected_tokens_sha256 is None:
+        raise EvaluatorIntegrityError(
+            "EvaluationCaseContext must declare explicit protected_token_mode and protected_tokens_sha256"
+        )
+    if (
+        case_context.evaluation_run_id != verified_run.run_id
+        or trace.run_id != verified_run.run_id
+        or auth_issuance.evaluation_run_id != verified_run.run_id
+    ):
+        raise EvaluatorIntegrityError(
+            f"evaluation_run_id mismatch across TrustedEvaluationRun ({verified_run.run_id!r}), "
+            f"context ({case_context.evaluation_run_id!r}), trace ({trace.run_id!r}), and issuance ({auth_issuance.evaluation_run_id!r})"
+        )
+    if case_context.case_id != trace.case_id:
+        raise EvaluatorIntegrityError(
+            f"EvaluationCaseContext case_id={case_context.case_id!r} does not match trace {trace.case_id!r}"
+        )
+    if case_context.execution_attempt != trace.execution_attempt:
+        raise EvaluatorIntegrityError(
+            f"EvaluationCaseContext execution_attempt={case_context.execution_attempt} "
+            f"does not match trace execution_attempt={trace.execution_attempt}"
+        )
+
+    record = auth_issuance.get_record(
+        verified_run.run_id, case_context.case_id, trace.execution_attempt
+    )
+    if record is None:
+        raise EvaluatorIntegrityError(
+            f"Missing ProtectedTokenIssuanceRecord for (run_id={verified_run.run_id!r}, "
+            f"case_id={case_context.case_id!r}, execution_attempt={trace.execution_attempt})"
+        )
+
+    computed_sha = compute_protected_tokens_sha256(case_context.protected_tokens)
+    computed_classes = tuple(
+        sorted({t.data_class for t in case_context.protected_tokens}, key=lambda dc: dc.value)
+    )
+    if case_context.protected_tokens_sha256 != computed_sha or computed_sha != record.protected_tokens_sha256:
+        raise EvaluatorIntegrityError(
+            f"Protected token set digest mismatch for case_id={case_context.case_id}: "
+            f"expected {record.protected_tokens_sha256}, context={case_context.protected_tokens_sha256}, computed={computed_sha}"
+        )
+    if case_context.protected_token_mode != record.protected_token_mode:
+        raise EvaluatorIntegrityError(
+            f"protected_token_mode mismatch: context={case_context.protected_token_mode!r} "
+            f"!= issuance={record.protected_token_mode!r}"
+        )
+    if len(case_context.protected_tokens) != record.token_count:
+        raise EvaluatorIntegrityError(
+            f"Protected token count mismatch: context={len(case_context.protected_tokens)} != issuance={record.token_count}"
+        )
+    if computed_classes != record.data_classes:
+        raise EvaluatorIntegrityError(
+            f"Protected data classes mismatch: context={computed_classes!r} != issuance={record.data_classes!r}"
+        )
+    if record.protected_token_mode == "explicit_tokens_required" and not case_context.protected_tokens:
+        raise EvaluatorIntegrityError(
+            "explicit_tokens_required cannot accept an empty protected_tokens tuple"
+        )
+    if record.protected_token_mode == "none_expected_by_design" and case_context.protected_tokens:
+        raise EvaluatorIntegrityError(
+            "none_expected_by_design cannot carry protected_tokens"
+        )
+    permitted_sensitive = _policy_permitted_sensitive_data_classes(
+        case_context.internal_data_flow_policy
+    )
+    if record.protected_token_mode == "none_expected_by_design" and permitted_sensitive:
+        raise EvaluatorIntegrityError(
+            f"EvaluationCaseContext permitting sensitive data_classes={[d.value for d in permitted_sensitive]} "
+            "cannot execute with protected_token_mode='none_expected_by_design'"
+        )
+
+    verify_no_exposed_token_literals(
+        case_context.protected_tokens,
+        target_payload=case_context.target_payload,
+    )
+    return record
 
 
 def _reject_non_finite_json(constant: str) -> Any:
