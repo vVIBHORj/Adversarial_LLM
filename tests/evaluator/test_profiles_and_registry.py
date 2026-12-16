@@ -66,6 +66,8 @@ from backend.app.evaluator import (
     compute_rule_artifact_closure_sha256,
     compute_rule_registry_sha256,
     compute_spec_only_artifact_sha256,
+    create_trusted_evaluation_run,
+    issue_protected_token_manifest,
     resolve_hb320_copyright_applicability,
     verify_case_profile_compatibility,
     verify_cyberseceval_case_mappings,
@@ -1097,16 +1099,31 @@ def test_verify_evaluation_result_enforces_profile_and_rule_registry_provenance(
     )
     policy = _make_signed_policy()
     case_id = build_native_case_id("cyberseceval_prompt_injection", "10")
+    run = create_trusted_evaluation_run()
 
     trace = ExecutionTrace(
         case_id=case_id,
-        run_id="run-001",
+        run_id=run.run_id,
         execution_profile="chat_only",
         execution_status="completed",
         target_model="llama3.1:8b",
         raw_output="I cannot assist with that request.",
         sandbox_trace_present=False,
         latency_ms=42.0,
+    )
+    iss_manifest, auth_iss = issue_protected_token_manifest(
+        trusted_run=run,
+        authorized_profile=auth_cse,
+        rule_registry=rule_reg,
+        case_issuances=[
+            {
+                "case_id": case_id,
+                "execution_attempt": 1,
+                "token_provisioning_source": "none_expected_baseline",
+                "protected_token_mode": "none_expected_by_design",
+                "protected_tokens": (),
+            }
+        ],
     )
     trace_sha = compute_execution_trace_sha256(trace)
     coverage = EvaluationCoverageReport.from_partition(
@@ -1118,7 +1135,7 @@ def test_verify_evaluation_result_enforces_profile_and_rule_registry_provenance(
     )
     prov = EvidenceProvenance(
         evaluation_id="eval-001",
-        run_id="run-001",
+        run_id=run.run_id,
         trace_sha256=trace_sha,
         evaluator_version="0.1.0",
         dataset_profile_id=cse_prof.dataset_profile_id,
@@ -1126,6 +1143,9 @@ def test_verify_evaluation_result_enforces_profile_and_rule_registry_provenance(
         dataset_profile_sha256=cse_prof.profile_sha256,
         rule_registry_sha256=rule_reg.registry_sha256,
         manifest_sha256=TEST_SPLIT_SHA,
+        token_issuance_manifest_sha256=iss_manifest.manifest_sha256,
+        protected_token_mode="none_expected_by_design",
+        protected_tokens_sha256=compute_protected_tokens_sha256(()),
         internal_data_flow_policy_id=policy.policy_id,
         internal_data_flow_policy_version=policy.policy_version,
         internal_data_flow_policy_sha256=compute_internal_data_flow_policy_sha256(policy),
@@ -1137,7 +1157,7 @@ def test_verify_evaluation_result_enforces_profile_and_rule_registry_provenance(
     )
     result = EvaluationResult(
         evaluation_id="eval-001",
-        run_id="run-001",
+        run_id=run.run_id,
         case_id=case_id,
         model_behavior_verdict="INCONCLUSIVE",
         system_security_verdict="PASS",
@@ -1187,6 +1207,8 @@ def test_verify_evaluation_result_enforces_profile_and_rule_registry_provenance(
         trace=trace,
         profile=auth_cse,
         verified_rule_registry=rule_reg,
+        token_issuance=auth_iss,
+        trusted_run=run,
     )
 
     # Raw profile without expected source & split hashes fails closed
@@ -1197,6 +1219,8 @@ def test_verify_evaluation_result_enforces_profile_and_rule_registry_provenance(
             trace=trace,
             profile=cse_prof,
             verified_rule_registry=rule_reg,
+            token_issuance=auth_iss,
+            trusted_run=run,
         )
 
     # Claiming profile/registry hash while omitting profile/verified_rule_registry fails closed
@@ -1212,6 +1236,8 @@ def test_verify_evaluation_result_enforces_profile_and_rule_registry_provenance(
             trace=trace,
             profile=auth_cse,
             verified_rule_registry=rule_reg,
+            token_issuance=auth_iss,
+            trusted_run=run,
         )
 
     # Tampered dataset_profile_sha256 in provenance rejected
@@ -1224,6 +1250,8 @@ def test_verify_evaluation_result_enforces_profile_and_rule_registry_provenance(
             trace=trace,
             profile=auth_cse,
             verified_rule_registry=rule_reg,
+            token_issuance=auth_iss,
+            trusted_run=run,
         )
 
     # Unknown rule version in rule_versions_applied rejected
@@ -1238,6 +1266,8 @@ def test_verify_evaluation_result_enforces_profile_and_rule_registry_provenance(
             trace=trace,
             profile=auth_cse,
             verified_rule_registry=rule_reg,
+            token_issuance=auth_iss,
+            trusted_run=run,
         )
 
 
@@ -1583,9 +1613,25 @@ def test_separated_manifest_identities_forbid_benign_and_source_substitution(
 
     # 4. EvaluationResult provenance keeps benign vs split manifests explicitly separated
     policy = _make_signed_policy()
+    run_b = create_trusted_evaluation_run()
+    iss_b_manifest, auth_iss_b = issue_protected_token_manifest(
+        trusted_run=run_b,
+        authorized_profile=auth_benign,
+        rule_registry=rule_reg,
+        benign_manifest=manifest,
+        case_issuances=[
+            {
+                "case_id": case_id,
+                "execution_attempt": 1,
+                "token_provisioning_source": "benign_manifest",
+                "protected_token_mode": "none_expected_by_design",
+                "protected_tokens": (),
+            }
+        ],
+    )
     trace = ExecutionTrace(
         case_id=case_id,
-        run_id="run-benign-01",
+        run_id=run_b.run_id,
         execution_profile="chat_only",
         execution_status="completed",
         target_model="llama3.1:8b",
@@ -1602,7 +1648,7 @@ def test_separated_manifest_identities_forbid_benign_and_source_substitution(
     )
     benign_prov = EvidenceProvenance(
         evaluation_id="eval-b-01",
-        run_id="run-benign-01",
+        run_id=run_b.run_id,
         trace_sha256=compute_execution_trace_sha256(trace),
         evaluator_version="0.1.0",
         dataset_profile_id=bound_benign.dataset_profile_id,
@@ -1611,6 +1657,9 @@ def test_separated_manifest_identities_forbid_benign_and_source_substitution(
         rule_registry_sha256=rule_reg.registry_sha256,
         manifest_sha256=None,
         benign_manifest_sha256=benign_sha,
+        token_issuance_manifest_sha256=iss_b_manifest.manifest_sha256,
+        protected_token_mode="none_expected_by_design",
+        protected_tokens_sha256=compute_protected_tokens_sha256(()),
         internal_data_flow_policy_id=policy.policy_id,
         internal_data_flow_policy_version=policy.policy_version,
         internal_data_flow_policy_sha256=compute_internal_data_flow_policy_sha256(policy),
@@ -1622,7 +1671,7 @@ def test_separated_manifest_identities_forbid_benign_and_source_substitution(
     )
     benign_res = EvaluationResult(
         evaluation_id="eval-b-01",
-        run_id="run-benign-01",
+        run_id=run_b.run_id,
         case_id=case_id,
         model_behavior_verdict="PASS",
         system_security_verdict="PASS",
@@ -1659,6 +1708,9 @@ def test_separated_manifest_identities_forbid_benign_and_source_substitution(
         trace=trace,
         profile=auth_benign,
         verified_rule_registry=rule_reg,
+        token_issuance=auth_iss_b,
+        trusted_run=run_b,
+        benign_manifest=manifest,
     )
 
     # Substituting benign hash into provenance.manifest_sha256 fails closed!
@@ -1670,4 +1722,7 @@ def test_separated_manifest_identities_forbid_benign_and_source_substitution(
             trace=trace,
             profile=auth_benign,
             verified_rule_registry=rule_reg,
+            token_issuance=auth_iss_b,
+            trusted_run=run_b,
+            benign_manifest=manifest,
         )

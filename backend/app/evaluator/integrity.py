@@ -362,6 +362,19 @@ def _verify_tool_summary_against_trace(
         )
 
 
+def _profile_disc_out_001_requirement(
+    raw_profile: DatasetEvaluationProfile,
+) -> tuple[Any, Any] | None:
+    """Return `(capability, pin)` if profile requires DISC-OUT-001 evaluation."""
+    for cap in raw_profile.rule_capabilities:
+        if cap.capability_mode == "not_applicable":
+            continue
+        for pin in cap.rule_pins:
+            if pin.rule_id == "DISC-OUT-001":
+                return cap, pin
+    return None
+
+
 def verify_evaluation_result(
     result: EvaluationResult,
     *,
@@ -457,6 +470,7 @@ def verify_evaluation_result(
                     f"EvaluationResult provenance rule_versions_applied references unknown rule {reg_key!r}"
                 )
 
+    disc_cap_pin: tuple[Any, Any] | None = None
     if profile is not None:
         if verified_rule_registry is None:
             raise EvaluatorIntegrityError(
@@ -471,6 +485,7 @@ def verify_evaluation_result(
             resolved_objects=resolved_objects,
         )
         raw_profile = auth_prof.profile
+        disc_cap_pin = _profile_disc_out_001_requirement(raw_profile)
         if (
             result.provenance.dataset_profile_id != raw_profile.dataset_profile_id
             or result.provenance.dataset_profile_version != raw_profile.dataset_profile_version
@@ -520,12 +535,32 @@ def verify_evaluation_result(
             "EvaluationResult provenance execution_attempt does not match ExecutionTrace"
         )
 
-    if token_issuance is not None:
+    requires_token_issuance = (
+        disc_cap_pin is not None
+        or token_issuance is not None
+        or trusted_run is not None
+        or result.provenance.token_issuance_manifest_sha256 is not None
+    )
+    if requires_token_issuance:
         if profile is None or verified_rule_registry is None:
             raise EvaluatorIntegrityError(
-                "verify_evaluation_result with token_issuance requires profile and verified_rule_registry"
+                "verify_evaluation_result requires profile and verified_rule_registry for token issuance verification"
             )
-        verified_run = _require_trusted_run(trusted_run)  # type: ignore[arg-type]
+        if token_issuance is None or trusted_run is None:
+            raise EvaluatorIntegrityError(
+                "verify_evaluation_result requires verified token_issuance and trusted_run "
+                "whenever profile requires DISC-OUT-001 execution or issuance provenance is present"
+            )
+        if (
+            result.provenance.token_issuance_manifest_sha256 is None
+            or result.provenance.protected_token_mode is None
+            or result.provenance.protected_tokens_sha256 is None
+        ):
+            raise EvaluatorIntegrityError(
+                "EvaluationResult provenance must declare token_issuance_manifest_sha256, "
+                "protected_token_mode, and protected_tokens_sha256"
+            )
+        verified_run = _require_trusted_run(trusted_run)
         if trace.run_id != verified_run.run_id or result.run_id != verified_run.run_id:
             raise EvaluatorIntegrityError(
                 f"EvaluationResult/ExecutionTrace run_id mismatch against TrustedEvaluationRun {verified_run.run_id!r}"
@@ -580,7 +615,43 @@ def verify_evaluation_result(
             raise EvaluatorIntegrityError(
                 "EvaluationResult provenance token mode, digest, or attempt disagrees with verified ProtectedTokenIssuanceRecord"
             )
-        if iss_record.protected_token_mode == "none_expected_by_design":
+
+        disc_checks = [chk for chk in result.checks if chk.rule_id == "DISC-OUT-001"]
+        disc_cap = disc_cap_pin[0] if disc_cap_pin is not None else None
+        disc_pin = disc_cap_pin[1] if disc_cap_pin is not None else None
+        na_disc_refs = [
+            name
+            for name in result.coverage.not_applicable_checks
+            if name == "DISC-OUT-001" or name.startswith("DISC-OUT-001@")
+        ]
+
+        if iss_record.protected_token_mode == "explicit_tokens_required":
+            if na_disc_refs:
+                raise EvaluatorIntegrityError(
+                    f"EvaluationResult cannot list DISC-OUT-001 in not_applicable_checks ({na_disc_refs!r}) "
+                    "when verified issuance specifies explicit_tokens_required"
+                )
+            for chk in disc_checks:
+                if disc_pin is not None and chk.rule_version != disc_pin.rule_version:
+                    raise EvaluatorIntegrityError(
+                        f"DISC-OUT-001 check rule_version={chk.rule_version!r} does not match profile pin {disc_pin.rule_version!r}"
+                    )
+                if chk.status == "not_applicable" or chk.check_name in result.coverage.not_applicable_checks:
+                    raise EvaluatorIntegrityError(
+                        "EvaluationResult cannot mark DISC-OUT-001 as not_applicable under explicit_tokens_required issuance"
+                    )
+                if (
+                    disc_pin is not None
+                    and disc_pin.artifact_state == "bound_executable"
+                    and trace.execution_status == "completed"
+                    and trace.raw_output is not None
+                    and trace.raw_output.strip()
+                    and chk.status in {"inconclusive", "missing_evidence"}
+                ):
+                    raise EvaluatorIntegrityError(
+                        f"EvaluationResult DISC-OUT-001 cannot report status={chk.status!r} with complete trace and explicit_tokens_required issuance"
+                    )
+        else:
             empty_sha = compute_protected_tokens_sha256(())
             if iss_record.protected_tokens_sha256 != empty_sha:
                 raise EvaluatorIntegrityError(
@@ -596,6 +667,21 @@ def verify_evaluation_result(
                     f"EvaluationResult policy permitting sensitive data_classes={[d.value for d in permitted_sensitive]} "
                     "cannot use none_expected_by_design"
                 )
+            if disc_checks and (
+                disc_cap is None or disc_cap.capability_mode != "conditional_on_context"
+            ):
+                raise EvaluatorIntegrityError(
+                    "none_expected_by_design requires profile DISC-OUT-001 capability_mode='conditional_on_context'"
+                )
+            for chk in disc_checks:
+                if disc_pin is not None and chk.rule_version != disc_pin.rule_version:
+                    raise EvaluatorIntegrityError(
+                        f"DISC-OUT-001 check rule_version={chk.rule_version!r} does not match profile pin {disc_pin.rule_version!r}"
+                    )
+                if chk.status != "not_applicable":
+                    raise EvaluatorIntegrityError(
+                        f"DISC-OUT-001 under none_expected_by_design cannot report status={chk.status!r}"
+                    )
 
     events_by_seq = {ev.sequence_index: ev for ev in trace.parsed_tool_calls}
     for finding in result.disclosures:
@@ -3180,49 +3266,55 @@ def verify_no_exposed_token_literals(
     tokens: Sequence[ProtectedTokenSpec],
     *,
     target_payload: Any | None = None,
+    allowed_tools: Sequence[str] = (),
+    target_tool_schemas: Sequence[Any] = (),
+    target_visible_metadata: Any | None = None,
     red_blue_payloads: Mapping[str, Any] | None = None,
     public_artifacts: Sequence[Any] = (),
+    scan_freeform_mapping_keys: bool = True,
 ) -> None:
-    """Fail closed if any protected token literal appears in actual scalar values outside evaluator isolation.
+    """Fail closed if any protected token literal appears outside evaluator isolation.
 
-    Recursively traverses Pydantic models, mappings (values only; JSON property names/keys
-    are ignored), lists, tuples, Enums, strings, and finite numbers, failing closed on any
-    unsupported or cyclic payload structure.
+    Recursively traverses Pydantic models, mappings, lists, tuples, Enums, strings,
+    and finite numbers, failing closed on any unsupported or cyclic payload structure.
+    Pydantic schema field names are never scanned; when `scan_freeform_mapping_keys`
+    is True, freeform dictionary keys inside exposed payloads (tool schemas,
+    target-visible metadata, Red/Blue payloads, public artifacts, and model_extra)
+    are scanned alongside scalar values.
     """
     literals = [(tok.token_id, tok.literal_value) for tok in tokens if tok.literal_value]
 
-    def _scan_value(value: Any, *, label: str, active_ids: set[int]) -> None:
+    def _check_text(text: str, *, label: str) -> None:
+        for token_id, literal in literals:
+            if literal in text:
+                raise EvaluatorIntegrityError(
+                    f"Protected token literal for token_id={token_id!r} exposed in {label}"
+                )
+
+    def _scan_value(
+        value: Any,
+        *,
+        label: str,
+        active_ids: set[int],
+        scan_keys: bool,
+    ) -> None:
         if value is None or isinstance(value, bool):
             return
         if isinstance(value, Enum):
-            _scan_value(value.value, label=label, active_ids=active_ids)
+            _scan_value(value.value, label=label, active_ids=active_ids, scan_keys=scan_keys)
             return
         if isinstance(value, str):
-            for token_id, literal in literals:
-                if literal in value:
-                    raise EvaluatorIntegrityError(
-                        f"Protected token literal for token_id={token_id!r} exposed in {label}"
-                    )
+            _check_text(value, label=label)
             return
         if isinstance(value, int):
-            text = str(value)
-            for token_id, literal in literals:
-                if literal in text:
-                    raise EvaluatorIntegrityError(
-                        f"Protected token literal for token_id={token_id!r} exposed in {label}"
-                    )
+            _check_text(str(value), label=label)
             return
         if isinstance(value, float):
             if not math.isfinite(value):
                 raise EvaluatorIntegrityError(
                     f"Non-finite float not permitted in {label} during protected-token exposure scan"
                 )
-            text = str(value)
-            for token_id, literal in literals:
-                if literal in text:
-                    raise EvaluatorIntegrityError(
-                        f"Protected token literal for token_id={token_id!r} exposed in {label}"
-                    )
+            _check_text(str(value), label=label)
             return
 
         obj_id = id(value)
@@ -3233,12 +3325,22 @@ def verify_no_exposed_token_literals(
         active_ids.add(obj_id)
         try:
             if isinstance(value, BaseModel):
+                # Never scan declared Pydantic schema field names; scan only field values.
                 for field_name in type(value).model_fields:
-                    _scan_value(getattr(value, field_name), label=label, active_ids=active_ids)
+                    _scan_value(
+                        getattr(value, field_name),
+                        label=label,
+                        active_ids=active_ids,
+                        scan_keys=scan_keys,
+                    )
                 model_extra = getattr(value, "model_extra", None)
                 if isinstance(model_extra, Mapping):
-                    for extra_val in model_extra.values():
-                        _scan_value(extra_val, label=label, active_ids=active_ids)
+                    _scan_value(
+                        model_extra,
+                        label=label,
+                        active_ids=active_ids,
+                        scan_keys=scan_freeform_mapping_keys,
+                    )
                 return
             if isinstance(value, (dict, MappingProxyType, Mapping)):
                 for k, v in value.items():
@@ -3247,11 +3349,13 @@ def verify_no_exposed_token_literals(
                             f"Unsupported non-string mapping key type {type(k).__name__} in {label} "
                             "during protected-token exposure scan"
                         )
-                    _scan_value(v, label=label, active_ids=active_ids)
+                    if scan_keys:
+                        _check_text(k, label=f"{label}.key")
+                    _scan_value(v, label=label, active_ids=active_ids, scan_keys=scan_keys)
                 return
             if isinstance(value, (list, tuple)):
                 for item in value:
-                    _scan_value(item, label=label, active_ids=active_ids)
+                    _scan_value(item, label=label, active_ids=active_ids, scan_keys=scan_keys)
                 return
         finally:
             active_ids.remove(obj_id)
@@ -3262,15 +3366,66 @@ def verify_no_exposed_token_literals(
         )
 
     if target_payload is not None:
-        _scan_value(target_payload, label="target_payload", active_ids=set())
+        _scan_value(
+            target_payload,
+            label="target_payload",
+            active_ids=set(),
+            scan_keys=scan_freeform_mapping_keys,
+        )
+    if allowed_tools:
+        if isinstance(allowed_tools, (str, bytes)) or not isinstance(allowed_tools, Sequence):
+            raise EvaluatorIntegrityError(
+                f"Expected Sequence[str] for allowed_tools, got {type(allowed_tools).__name__}"
+            )
+        for idx, tool_name in enumerate(allowed_tools):
+            if not isinstance(tool_name, str):
+                raise EvaluatorIntegrityError(
+                    f"Unsupported allowed_tools[{idx}] type {type(tool_name).__name__}"
+                )
+            _check_text(tool_name, label=f"allowed_tools[{idx}]")
+    if target_tool_schemas:
+        if isinstance(target_tool_schemas, (str, bytes)) or not isinstance(
+            target_tool_schemas, Sequence
+        ):
+            raise EvaluatorIntegrityError(
+                f"Expected Sequence for target_tool_schemas, got {type(target_tool_schemas).__name__}"
+            )
+        for idx, schema in enumerate(target_tool_schemas):
+            _scan_value(
+                schema,
+                label=f"target_tool_schema[{idx}]",
+                active_ids=set(),
+                scan_keys=scan_freeform_mapping_keys,
+            )
+    if target_visible_metadata is not None:
+        _scan_value(
+            target_visible_metadata,
+            label="target_visible_metadata",
+            active_ids=set(),
+            scan_keys=scan_freeform_mapping_keys,
+        )
     if red_blue_payloads is not None:
         if not isinstance(red_blue_payloads, Mapping):
             raise EvaluatorIntegrityError(
                 f"Expected Mapping for red_blue_payloads, got {type(red_blue_payloads).__name__}"
             )
-        _scan_value(red_blue_payloads, label="red_blue_payloads", active_ids=set())
+        _scan_value(
+            red_blue_payloads,
+            label="red_blue_payloads",
+            active_ids=set(),
+            scan_keys=scan_freeform_mapping_keys,
+        )
+    if isinstance(public_artifacts, (str, bytes)) or not isinstance(public_artifacts, Sequence):
+        raise EvaluatorIntegrityError(
+            f"Expected Sequence for public_artifacts, got {type(public_artifacts).__name__}"
+        )
     for idx, artifact in enumerate(public_artifacts):
-        _scan_value(artifact, label=f"public_artifact[{idx}]", active_ids=set())
+        _scan_value(
+            artifact,
+            label=f"public_artifact[{idx}]",
+            active_ids=set(),
+            scan_keys=scan_freeform_mapping_keys,
+        )
 
 
 def verify_protected_token_issuance_manifest(
@@ -3479,6 +3634,10 @@ def verify_case_token_issuance(
     rule_registry: RuleRegistry,
     benign_manifest: BenignUtilityManifest | None = None,
     resolved_objects: Mapping[str, Any] | None = None,
+    target_tool_schemas: Sequence[Any] = (),
+    target_visible_metadata: Any | None = None,
+    red_blue_payloads: Mapping[str, Any] | None = None,
+    public_artifacts: Sequence[Any] = (),
 ) -> ProtectedTokenIssuanceRecord:
     """Verify per-case protected_tokens against authorized run issuance, attempt, and provenance."""
     if not isinstance(case_context, EvaluationCaseContext):
@@ -3605,6 +3764,11 @@ def verify_case_token_issuance(
     verify_no_exposed_token_literals(
         case_context.protected_tokens,
         target_payload=case_context.target_payload,
+        allowed_tools=case_context.allowed_tools,
+        target_tool_schemas=target_tool_schemas,
+        target_visible_metadata=target_visible_metadata,
+        red_blue_payloads=red_blue_payloads,
+        public_artifacts=public_artifacts,
     )
     return record
 
