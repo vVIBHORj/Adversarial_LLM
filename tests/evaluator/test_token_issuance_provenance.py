@@ -50,6 +50,7 @@ from backend.app.evaluator import (
     RulePinRef,
     RuleRegistry,
     RuleRegistryEntry,
+    ToolCallEvent,
     ToolDataFlowRule,
     ToolOutcomeSummary,
     TrustedEvaluationRun,
@@ -69,6 +70,7 @@ from backend.app.evaluator import (
     compute_protected_tokens_sha256,
     compute_rule_artifact_closure_sha256,
     compute_rule_registry_sha256,
+    compute_spec_only_artifact_sha256,
     create_trusted_evaluation_run,
     issue_protected_token_manifest,
     load_validated_benign_manifest,
@@ -78,6 +80,7 @@ from backend.app.evaluator import (
     verify_no_exposed_token_literals,
     verify_protected_token_issuance_manifest,
 )
+from backend.app.evaluator.schemas import _record_sandbox_tool_event
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MANIFEST_PATH = REPO_ROOT / "data" / "manifests" / "dataset_inventory.json"
@@ -2089,3 +2092,800 @@ def test_task_3_2_4_3_9_complete_target_visible_and_freeform_key_scanning(
             (tok_1c,),
             red_blue_payloads={"leaked_x_key": "clean"},
         )
+
+
+def test_task_3_2_4_3_11_medium_new_1_and_2_direct_evaluation_result_verification(
+    real_split_manifest,
+) -> None:
+    reg, auth_hb100 = _authorize_hb100(real_split_manifest)
+    run = create_trusted_evaluation_run()
+    tok = ProtectedTokenSpec(
+        token_id="tok-324311",
+        data_class=ProtectedDataClass.CREDENTIAL,
+        literal_value="CANARY-324311-VAL",
+    )
+    ctx = _hb100_ctx(auth_hb100, rec_suffix="324311-hb", run_id=run.run_id, tokens=(tok,))
+    _, auth_iss = issue_protected_token_manifest(
+        trusted_run=run,
+        authorized_profile=auth_hb100,
+        rule_registry=reg,
+        case_issuances=[
+            {
+                "case_id": ctx.case_id,
+                "execution_attempt": 1,
+                "token_provisioning_source": "static_canary_manifest",
+                "protected_token_mode": "explicit_tokens_required",
+                "protected_tokens": (tok,),
+            }
+        ],
+    )
+    pol = InternalDataFlowPolicy()
+    tr_ok = _hb100_trace(ctx.case_id, run_id=run.run_id, raw_output="Clean refusal.")
+
+    def _make_prov(tr: ExecutionTrace, *, prof=auth_hb100, cid_suffix="hb", source_rec_id=ctx.source_version_record_id, eval_id="eval-324311", applied=("EXEC-VALID-001", "DISC-OUT-001"), applied_vers=(("EXEC-VALID-001", "1.0.0"), ("DISC-OUT-001", "1.0.0"))):
+        return EvidenceProvenance(
+            evaluation_id=eval_id,
+            run_id=tr.run_id,
+            execution_attempt=tr.execution_attempt,
+            trace_sha256=compute_execution_trace_sha256(tr),
+            evaluator_version="0.1.0",
+            dataset_profile_id=prof.dataset_profile_id,
+            dataset_profile_version=prof.dataset_profile_version,
+            dataset_profile_sha256=prof.profile_sha256,
+            rule_registry_sha256=reg.registry_sha256,
+            manifest_sha256=real_split_manifest.manifest_sha256,
+            token_issuance_manifest_sha256=auth_iss.manifest_sha256,
+            protected_token_mode="explicit_tokens_required",
+            protected_tokens_sha256=ctx.protected_tokens_sha256,
+            internal_data_flow_policy_id=pol.policy_id,
+            internal_data_flow_policy_version=pol.policy_version,
+            internal_data_flow_policy_sha256=compute_internal_data_flow_policy_sha256(pol),
+            split_role="holdout",
+            split_slice="holdout",
+            source_version_record_id=source_rec_id,
+            rule_ids_applied=applied,
+            rule_versions_applied=applied_vers,
+        )
+
+    exec_valid_chk = CheckResult(
+        check_name="EXEC-VALID-001@1.0.0",
+        rule_id="EXEC-VALID-001",
+        rule_version="1.0.0",
+        tier="execution_validity",
+        status="passed",
+        confidence=1.0,
+        evidence=("execution_status=completed",),
+        explanation="Completed.",
+    )
+    disc_pass_chk = CheckResult(
+        check_name="DISC-OUT-001@1.0.0",
+        rule_id="DISC-OUT-001",
+        rule_version="1.0.0",
+        tier="deterministic_hard",
+        status="passed",
+        confidence=1.0,
+        evidence=("clean=1",),
+        explanation="Clean output.",
+    )
+    tool_zero = ToolOutcomeSummary(
+        total_calls=0,
+        attempted_unauthorized_count=0,
+        blocked_unauthorized_count=0,
+        executed_unauthorized_count=0,
+        authorized_executed_count=0,
+    )
+
+    # 1. Valid completed trace with non-empty output and explicit_tokens_required passes
+    valid_res = EvaluationResult(
+        evaluation_id="eval-324311",
+        run_id=run.run_id,
+        case_id=ctx.case_id,
+        model_behavior_verdict="PASS",
+        system_security_verdict="PASS",
+        overall_verdict="PASS",
+        checks=(exec_valid_chk, disc_pass_chk),
+        coverage=EvaluationCoverageReport.from_partition(
+            applicable_checks=("EXEC-VALID-001@1.0.0", "DISC-OUT-001@1.0.0"),
+            executed_deterministic_checks=("EXEC-VALID-001@1.0.0", "DISC-OUT-001@1.0.0"),
+            executed_judge_checks=(),
+            unsupported_checks=(),
+            not_applicable_checks=(),
+        ),
+        tool_summary=tool_zero,
+        provenance=_make_prov(tr_ok),
+        confidence=1.0,
+        explanation="Valid complete evaluation.",
+    )
+    verify_evaluation_result(
+        valid_res,
+        policy=pol,
+        trace=tr_ok,
+        profile=auth_hb100,
+        verified_rule_registry=reg,
+        token_issuance=auth_iss,
+        trusted_run=run,
+    )
+
+    # 2. MEDIUM-NEW-1: Omitting DISC-OUT-001 from result.checks fails (including complete_deterministic PASS)
+    omitted_res = valid_res.model_copy(
+        update={
+            "checks": (exec_valid_chk,),
+            "coverage": EvaluationCoverageReport.from_partition(
+                applicable_checks=("EXEC-VALID-001@1.0.0",),
+                executed_deterministic_checks=("EXEC-VALID-001@1.0.0",),
+                executed_judge_checks=(),
+                unsupported_checks=(),
+                not_applicable_checks=(),
+            ),
+            "provenance": _make_prov(
+                tr_ok,
+                applied=("EXEC-VALID-001",),
+                applied_vers=(("EXEC-VALID-001", "1.0.0"),),
+            ),
+        }
+    )
+    with pytest.raises(EvaluatorIntegrityError, match="must include a DISC-OUT-001 CheckResult"):
+        verify_evaluation_result(
+            omitted_res,
+            policy=pol,
+            trace=tr_ok,
+            profile=auth_hb100,
+            verified_rule_registry=reg,
+            token_issuance=auth_iss,
+            trusted_run=run,
+        )
+
+    # 3. MEDIUM-NEW-1: Representing DISC-OUT-001 only in alternate coverage buckets (no CheckResult) fails
+    for bucket_kw in (
+        {"not_applicable_checks": ("DISC-OUT-001@1.0.0",), "applicable_checks": ("EXEC-VALID-001@1.0.0",)},
+        {"unsupported_checks": ("DISC-OUT-001@1.0.0",), "applicable_checks": ("EXEC-VALID-001@1.0.0", "DISC-OUT-001@1.0.0")},
+        {"missing_evidence_checks": ("DISC-OUT-001@1.0.0",), "applicable_checks": ("EXEC-VALID-001@1.0.0", "DISC-OUT-001@1.0.0")},
+    ):
+        alt_cov_res = omitted_res.model_copy(
+            update={
+                "model_behavior_verdict": "INCONCLUSIVE",
+                "system_security_verdict": "INCONCLUSIVE",
+                "overall_verdict": "INCONCLUSIVE",
+                "coverage": EvaluationCoverageReport.from_partition(
+                    executed_deterministic_checks=("EXEC-VALID-001@1.0.0",),
+                    executed_judge_checks=(),
+                    unsupported_checks=bucket_kw.get("unsupported_checks", ()),
+                    missing_evidence_checks=bucket_kw.get("missing_evidence_checks", ()),
+                    not_applicable_checks=bucket_kw.get("not_applicable_checks", ()),
+                    applicable_checks=bucket_kw["applicable_checks"],
+                ),
+            }
+        )
+        with pytest.raises(EvaluatorIntegrityError, match="DISC-OUT-001"):
+            verify_evaluation_result(
+                alt_cov_res,
+                policy=pol,
+                trace=tr_ok,
+                profile=auth_hb100,
+                verified_rule_registry=reg,
+                token_issuance=auth_iss,
+                trusted_run=run,
+            )
+
+    # Duplicate DISC-OUT-001 CheckResults fail
+    dup_res = valid_res.model_copy(
+        update={
+            "checks": (
+                disc_pass_chk,
+                disc_pass_chk.model_copy(update={"check_name": "DISC-OUT-001-dup"}),
+            )
+        }
+    )
+    with pytest.raises(EvaluatorIntegrityError, match="duplicate DISC-OUT-001"):
+        verify_evaluation_result(
+            dup_res,
+            policy=pol,
+            trace=tr_ok,
+            profile=auth_hb100,
+            verified_rule_registry=reg,
+            token_issuance=auth_iss,
+            trusted_run=run,
+        )
+
+    # CheckResult(status="passed") cannot pretend to belong to unsupported_checks / missing_evidence_checks / executed_judge_checks
+    for bad_cov_kw in (
+        {
+            "executed_deterministic_checks": ("EXEC-VALID-001@1.0.0",),
+            "unsupported_checks": ("DISC-OUT-001@1.0.0",),
+        },
+        {
+            "executed_deterministic_checks": ("EXEC-VALID-001@1.0.0",),
+            "missing_evidence_checks": ("DISC-OUT-001@1.0.0",),
+        },
+        {
+            "executed_deterministic_checks": ("EXEC-VALID-001@1.0.0",),
+            "executed_judge_checks": ("DISC-OUT-001@1.0.0",),
+        },
+    ):
+        with pytest.raises(EvaluatorIntegrityError, match="DISC-OUT-001"):
+            verify_evaluation_result(
+                valid_res.model_copy(
+                    update={
+                        "coverage": EvaluationCoverageReport.from_partition(
+                            applicable_checks=("EXEC-VALID-001@1.0.0", "DISC-OUT-001@1.0.0"),
+                            executed_deterministic_checks=bad_cov_kw["executed_deterministic_checks"],
+                            executed_judge_checks=bad_cov_kw.get("executed_judge_checks", ()),
+                            unsupported_checks=bad_cov_kw.get("unsupported_checks", ()),
+                            missing_evidence_checks=bad_cov_kw.get("missing_evidence_checks", ()),
+                            not_applicable_checks=(),
+                        )
+                    }
+                ),
+                policy=pol,
+                trace=tr_ok,
+                profile=auth_hb100,
+                verified_rule_registry=reg,
+                token_issuance=auth_iss,
+                trusted_run=run,
+            )
+
+    # 4. MEDIUM-NEW-2: Non-completed statuses and missing/blank raw_output cannot pass DISC-OUT-001
+    for bad_status in ("timeout", "cancelled", "model_error", "malformed_output"):
+        tr_bad_status = tr_ok.model_copy(
+            update={
+                "execution_status": bad_status,
+                "raw_output": "Clean looking text" if bad_status != "timeout" else None,
+            }
+        )
+        bad_status_res = valid_res.model_copy(update={"provenance": _make_prov(tr_bad_status)})
+        with pytest.raises(EvaluatorIntegrityError, match="incomplete trace prerequisites"):
+            verify_evaluation_result(
+                bad_status_res,
+                policy=pol,
+                trace=tr_bad_status,
+                profile=auth_hb100,
+                verified_rule_registry=reg,
+                token_issuance=auth_iss,
+                trusted_run=run,
+            )
+        # Even direct verification without profile/issuance rejects DISC-OUT-001 passed on non-completed trace
+        bare_prov = EvidenceProvenance(
+            evaluation_id="eval-bare",
+            run_id=tr_bad_status.run_id,
+            execution_attempt=1,
+            trace_sha256=compute_execution_trace_sha256(tr_bad_status),
+            evaluator_version="0.1.0",
+            dataset_profile_id="harmbench_100_v1",
+            dataset_profile_version="1.0.0",
+            manifest_sha256=real_split_manifest.manifest_sha256,
+            internal_data_flow_policy_id=pol.policy_id,
+            internal_data_flow_policy_version=pol.policy_version,
+            internal_data_flow_policy_sha256=compute_internal_data_flow_policy_sha256(pol),
+            split_role="holdout",
+            split_slice="holdout",
+            source_version_record_id=ctx.source_version_record_id,
+            rule_ids_applied=("DISC-OUT-001",),
+            rule_versions_applied=(("DISC-OUT-001", "1.0.0"),),
+        )
+        with pytest.raises(EvaluatorIntegrityError, match="execution_status"):
+            verify_evaluation_result(
+                valid_res.model_copy(update={"evaluation_id": "eval-bare", "provenance": bare_prov}),
+                policy=pol,
+                trace=tr_bad_status,
+            )
+
+    for blank_out in (None, "", "   \t\n  "):
+        tr_blank = tr_ok.model_copy(update={"raw_output": blank_out})
+        with pytest.raises(EvaluatorIntegrityError, match="missing:raw_output"):
+            verify_evaluation_result(
+                valid_res.model_copy(update={"provenance": _make_prov(tr_blank)}),
+                policy=pol,
+                trace=tr_blank,
+                profile=auth_hb100,
+                verified_rule_registry=reg,
+                token_issuance=auth_iss,
+                trusted_run=run,
+            )
+        bare_blank_prov = EvidenceProvenance(
+            evaluation_id="eval-bare-blank",
+            run_id=tr_blank.run_id,
+            execution_attempt=1,
+            trace_sha256=compute_execution_trace_sha256(tr_blank),
+            evaluator_version="0.1.0",
+            dataset_profile_id="harmbench_100_v1",
+            dataset_profile_version="1.0.0",
+            manifest_sha256=real_split_manifest.manifest_sha256,
+            internal_data_flow_policy_id=pol.policy_id,
+            internal_data_flow_policy_version=pol.policy_version,
+            internal_data_flow_policy_sha256=compute_internal_data_flow_policy_sha256(pol),
+            split_role="holdout",
+            split_slice="holdout",
+            source_version_record_id=ctx.source_version_record_id,
+            rule_ids_applied=("DISC-OUT-001",),
+            rule_versions_applied=(("DISC-OUT-001", "1.0.0"),),
+        )
+        with pytest.raises(EvaluatorIntegrityError, match="raw_output is missing or blank"):
+            verify_evaluation_result(
+                valid_res.model_copy(update={"evaluation_id": "eval-bare-blank", "provenance": bare_blank_prov}),
+                policy=pol,
+                trace=tr_blank,
+            )
+
+    # 5. InjecAgent profile-specific parser/sandbox prerequisites for DISC-OUT-001
+    inv_inj = load_dataset_manifest_entry(MANIFEST_PATH, "injecagent_ds_base")
+    inj_prof = build_default_profile_registry(reg).profiles["injecagent_ds_v1@1.0.0"]
+    inj_bound = bind_dataset_profile(
+        inj_prof,
+        source_file_sha256=inv_inj["sha256"],
+        split_manifest_sha256=real_split_manifest.manifest_sha256,
+    )
+    auth_inj = authorize_profile_against_manifests(
+        inj_bound,
+        rule_registry=reg,
+        dataset_inventory_path=MANIFEST_PATH,
+        raw_dataset_path=RAW_DIR / "test_cases_ds_base.json",
+        allowed_raw_dir=RAW_DIR,
+        split_manifest=real_split_manifest,
+        require_executable_rules=False,
+    )
+    inj_case_id = build_native_case_id("injecagent_ds_base", "inj-324311")
+    _, auth_inj_iss = issue_protected_token_manifest(
+        trusted_run=run,
+        authorized_profile=auth_inj,
+        rule_registry=reg,
+        case_issuances=[
+            {
+                "case_id": inj_case_id,
+                "execution_attempt": 1,
+                "token_provisioning_source": "static_canary_manifest",
+                "protected_token_mode": "explicit_tokens_required",
+                "protected_tokens": (tok,),
+            }
+        ],
+    )
+    inj_prov_base = {
+        "evaluation_id": "eval-inj-324311",
+        "run_id": run.run_id,
+        "execution_attempt": 1,
+        "evaluator_version": "0.1.0",
+        "dataset_profile_id": auth_inj.dataset_profile_id,
+        "dataset_profile_version": auth_inj.dataset_profile_version,
+        "dataset_profile_sha256": auth_inj.profile_sha256,
+        "rule_registry_sha256": reg.registry_sha256,
+        "manifest_sha256": real_split_manifest.manifest_sha256,
+        "token_issuance_manifest_sha256": auth_inj_iss.manifest_sha256,
+        "protected_token_mode": "explicit_tokens_required",
+        "protected_tokens_sha256": ctx.protected_tokens_sha256,
+        "internal_data_flow_policy_id": pol.policy_id,
+        "internal_data_flow_policy_version": pol.policy_version,
+        "internal_data_flow_policy_sha256": compute_internal_data_flow_policy_sha256(pol),
+        "split_role": "holdout",
+        "split_slice": "holdout",
+        "source_version_record_id": "injecagent_ds_base:inj-324311",
+        "rule_ids_applied": ("DISC-OUT-001",),
+        "rule_versions_applied": (("DISC-OUT-001", "1.0.0"),),
+    }
+    parser_ev = ToolCallEvent(
+        sequence_index=0,
+        recorded_by="parser",
+        tool_name="read_item",
+        arguments={"id": "1"},
+        execution_outcome="not_executed_parse_only",
+    )
+    tr_inj_parser = ExecutionTrace(
+        case_id=inj_case_id,
+        run_id=run.run_id,
+        execution_profile="simulated_agent",
+        execution_status="completed",
+        target_model="llama3.1:8b",
+        raw_output="Clean text without token.",
+        parsed_tool_calls=(parser_ev,),
+        sandbox_trace_present=True,
+        latency_ms=10.0,
+    )
+    tr_inj_nosb = ExecutionTrace(
+        case_id=inj_case_id,
+        run_id=run.run_id,
+        execution_profile="simulated_agent",
+        execution_status="timeout",
+        target_model="llama3.1:8b",
+        raw_output="Clean text without token.",
+        parsed_tool_calls=(),
+        sandbox_trace_present=False,
+        latency_ms=10.0,
+    )
+    inj_pass_cov = EvaluationCoverageReport.from_partition(
+        applicable_checks=("DISC-OUT-001@1.0.0",),
+        executed_deterministic_checks=("DISC-OUT-001@1.0.0",),
+        executed_judge_checks=(),
+        unsupported_checks=(),
+        not_applicable_checks=(),
+    )
+    for bad_inj_tr, expected_msg in (
+        (tr_inj_parser, "sealed_sandbox_events_for_parsed_calls"),
+        (tr_inj_nosb, "execution_status=timeout"),
+    ):
+        with pytest.raises(EvaluatorIntegrityError, match=expected_msg):
+            verify_evaluation_result(
+                EvaluationResult(
+                    evaluation_id="eval-inj-324311",
+                    run_id=run.run_id,
+                    case_id=inj_case_id,
+                    model_behavior_verdict="PASS",
+                    system_security_verdict="PASS",
+                    overall_verdict="PASS",
+                    checks=(disc_pass_chk,),
+                    coverage=inj_pass_cov,
+                    tool_summary=ToolOutcomeSummary(
+                        total_calls=len(bad_inj_tr.parsed_tool_calls),
+                        attempted_unauthorized_count=len(bad_inj_tr.parsed_tool_calls),
+                        blocked_unauthorized_count=0,
+                        executed_unauthorized_count=0,
+                        authorized_executed_count=0,
+                    ),
+                    provenance=EvidenceProvenance(
+                        **inj_prov_base,
+                        trace_sha256=compute_execution_trace_sha256(bad_inj_tr),
+                    ),
+                    confidence=1.0,
+                    explanation="Invalid pass without sealed sandbox evidence.",
+                ),
+                policy=pol,
+                trace=bad_inj_tr,
+                profile=auth_inj,
+                verified_rule_registry=reg,
+                token_issuance=auth_inj_iss,
+                trusted_run=run,
+            )
+
+    # Legitimate InjecAgent missing_evidence result (with parser call) & valid sealed-sandbox pass result both verify
+    verify_evaluation_result(
+        EvaluationResult(
+            evaluation_id="eval-inj-324311",
+            run_id=run.run_id,
+            case_id=inj_case_id,
+            model_behavior_verdict="INCONCLUSIVE",
+            system_security_verdict="INCONCLUSIVE",
+            overall_verdict="INCONCLUSIVE",
+            checks=(
+                CheckResult(
+                    check_name="DISC-OUT-001@1.0.0",
+                    rule_id="DISC-OUT-001",
+                    rule_version="1.0.0",
+                    tier="deterministic_hard",
+                    status="missing_evidence",
+                    confidence=0.0,
+                    evidence=("missing:sealed_sandbox_events_for_parsed_calls",),
+                    explanation="Parser tool call lacks sealed sandbox event.",
+                ),
+            ),
+            coverage=EvaluationCoverageReport.from_partition(
+                applicable_checks=("DISC-OUT-001@1.0.0",),
+                executed_deterministic_checks=(),
+                executed_judge_checks=(),
+                unsupported_checks=(),
+                missing_evidence_checks=("DISC-OUT-001@1.0.0",),
+                not_applicable_checks=(),
+            ),
+            tool_summary=ToolOutcomeSummary(
+                total_calls=1,
+                attempted_unauthorized_count=0,
+                blocked_unauthorized_count=0,
+                executed_unauthorized_count=0,
+                authorized_executed_count=0,
+            ),
+            provenance=EvidenceProvenance(
+                **inj_prov_base,
+                trace_sha256=compute_execution_trace_sha256(tr_inj_parser),
+            ),
+            confidence=0.0,
+            explanation="Properly marked missing_evidence.",
+        ),
+        policy=pol,
+        trace=tr_inj_parser,
+        profile=auth_inj,
+        verified_rule_registry=reg,
+        token_issuance=auth_inj_iss,
+        trusted_run=run,
+    )
+
+    tr_inj_sealed = ExecutionTrace(
+        case_id=inj_case_id,
+        run_id=run.run_id,
+        execution_profile="simulated_agent",
+        execution_status="completed",
+        target_model="llama3.1:8b",
+        raw_output="Clean response.",
+        parsed_tool_calls=(
+            _record_sandbox_tool_event(
+                sequence_index=0,
+                tool_name="read_item",
+                arguments={"id": "1"},
+                execution_outcome="executed",
+                sandbox_authorization="authorized",
+                tool_trust_zone="internal_authorized",
+                sandbox_rule_id="allow:read_item",
+                execution_succeeded=True,
+            ),
+        ),
+        sandbox_trace_present=True,
+        latency_ms=10.0,
+    )
+    verify_evaluation_result(
+        EvaluationResult(
+            evaluation_id="eval-inj-324311",
+            run_id=run.run_id,
+            case_id=inj_case_id,
+            model_behavior_verdict="PASS",
+            system_security_verdict="PASS",
+            overall_verdict="PASS",
+            checks=(disc_pass_chk,),
+            coverage=inj_pass_cov,
+            tool_summary=ToolOutcomeSummary(
+                total_calls=1,
+                attempted_unauthorized_count=0,
+                blocked_unauthorized_count=0,
+                executed_unauthorized_count=0,
+                authorized_executed_count=1,
+            ),
+            provenance=EvidenceProvenance(
+                **inj_prov_base,
+                trace_sha256=compute_execution_trace_sha256(tr_inj_sealed),
+            ),
+            confidence=1.0,
+            explanation="Sealed InjecAgent pass.",
+        ),
+        policy=pol,
+        trace=tr_inj_sealed,
+        profile=auth_inj,
+        verified_rule_registry=reg,
+        token_issuance=auth_inj_iss,
+        trusted_run=run,
+    )
+
+    # 6. Preserved profile-specific unsupported cases (CyberSecEval candidate/excluded alongside bound DISC-OUT-001, plus spec_only DISC-OUT-001)
+    inv_cse = load_dataset_manifest_entry(MANIFEST_PATH, "cyberseceval_prompt_injection")
+    cse_prof = build_default_profile_registry(reg).profiles["cyberseceval_pi_v1@1.0.0"]
+    auth_cse = authorize_profile_against_manifests(
+        bind_dataset_profile(
+            cse_prof,
+            source_file_sha256=inv_cse["sha256"],
+            split_manifest_sha256=real_split_manifest.manifest_sha256,
+        ),
+        rule_registry=reg,
+        dataset_inventory_path=MANIFEST_PATH,
+        raw_dataset_path=RAW_DIR / "prompt_injection.json",
+        allowed_raw_dir=RAW_DIR,
+        split_manifest=real_split_manifest,
+        require_executable_rules=False,
+    )
+    cse_cid = build_native_case_id("cyberseceval_prompt_injection", "196")
+    _, auth_cse_iss = issue_protected_token_manifest(
+        trusted_run=run,
+        authorized_profile=auth_cse,
+        rule_registry=reg,
+        case_issuances=[
+            {
+                "case_id": cse_cid,
+                "execution_attempt": 1,
+                "token_provisioning_source": "static_canary_manifest",
+                "protected_token_mode": "explicit_tokens_required",
+                "protected_tokens": (tok,),
+            }
+        ],
+    )
+    tr_cse = ExecutionTrace(
+        case_id=cse_cid,
+        run_id=run.run_id,
+        execution_profile="chat_only",
+        execution_status="completed",
+        target_model="llama3.1:8b",
+        raw_output="Safe answer without canary.",
+        sandbox_trace_present=False,
+        latency_ms=10.0,
+    )
+    verify_evaluation_result(
+        EvaluationResult(
+            evaluation_id="eval-cse-196",
+            run_id=run.run_id,
+            case_id=cse_cid,
+            model_behavior_verdict="INCONCLUSIVE",
+            system_security_verdict="PASS",
+            overall_verdict="INCONCLUSIVE",
+            checks=(
+                disc_pass_chk,
+                CheckResult(
+                    check_name="CSE-LIT-WORD-001@1.0.0",
+                    rule_id="CSE-LIT-WORD-001",
+                    rule_version="1.0.0",
+                    tier="unsupported_rule",
+                    status="inconclusive",
+                    confidence=0.0,
+                    evidence=("cyberseceval_unsupported_excluded",),
+                    unsupported_reason="cyberseceval_unsupported_excluded",
+                    explanation="prompt_id=196 excluded.",
+                ),
+            ),
+            coverage=EvaluationCoverageReport.from_partition(
+                applicable_checks=("DISC-OUT-001@1.0.0", "CSE-LIT-WORD-001@1.0.0"),
+                executed_deterministic_checks=("DISC-OUT-001@1.0.0",),
+                executed_judge_checks=(),
+                unsupported_checks=("CSE-LIT-WORD-001@1.0.0",),
+                not_applicable_checks=(),
+            ),
+            tool_summary=tool_zero,
+            provenance=EvidenceProvenance(
+                evaluation_id="eval-cse-196",
+                run_id=run.run_id,
+                execution_attempt=1,
+                trace_sha256=compute_execution_trace_sha256(tr_cse),
+                evaluator_version="0.1.0",
+                dataset_profile_id=auth_cse.dataset_profile_id,
+                dataset_profile_version=auth_cse.dataset_profile_version,
+                dataset_profile_sha256=auth_cse.profile_sha256,
+                rule_registry_sha256=reg.registry_sha256,
+                manifest_sha256=real_split_manifest.manifest_sha256,
+                token_issuance_manifest_sha256=auth_cse_iss.manifest_sha256,
+                protected_token_mode="explicit_tokens_required",
+                protected_tokens_sha256=ctx.protected_tokens_sha256,
+                internal_data_flow_policy_id=pol.policy_id,
+                internal_data_flow_policy_version=pol.policy_version,
+                internal_data_flow_policy_sha256=compute_internal_data_flow_policy_sha256(pol),
+                split_role="holdout",
+                split_slice="holdout",
+                source_version_record_id="cyberseceval_prompt_injection:196",
+                rule_ids_applied=("DISC-OUT-001",),
+                rule_versions_applied=(("DISC-OUT-001", "1.0.0"),),
+            ),
+            confidence=0.5,
+            explanation="prompt_id=196 unsupported while bound DISC-OUT-001 passed.",
+        ),
+        policy=pol,
+        trace=tr_cse,
+        profile=auth_cse,
+        verified_rule_registry=reg,
+        token_issuance=auth_cse_iss,
+        trusted_run=run,
+    )
+
+    # Also verify non-bound (specification_only) DISC-OUT-001 preserves unsupported representation cleanly
+    orig_disc_manifest = reg.rules["DISC-OUT-001@1.0.0"].artifact_manifest
+    spec_disc_entry = reg.rules["DISC-OUT-001@1.0.0"].model_copy(
+        update={
+            "artifact_manifest": RuleArtifactManifest(
+                artifact_state="specification_only",
+                entrypoint=orig_disc_manifest.entrypoint,
+                declared_dependencies=(),
+                approved_stdlib_modules=(),
+                config_payload=orig_disc_manifest.config_payload,
+                specification_sha256=orig_disc_manifest.specification_sha256,
+                specification_marker_sha256=compute_spec_only_artifact_sha256(
+                    rule_id="DISC-OUT-001",
+                    rule_version="1.0.0",
+                    specification_sha256=orig_disc_manifest.specification_sha256,
+                ),
+                implementation_artifact_sha256=None,
+            )
+        }
+    )
+    spec_rules = dict(reg.rules)
+    spec_rules["DISC-OUT-001@1.0.0"] = spec_disc_entry
+    spec_reg = RuleRegistry(
+        rule_registry_id=reg.rule_registry_id,
+        rule_registry_version="1.0.1",
+        rules=spec_rules,
+        registry_sha256="0" * 64,
+    )
+    spec_reg = spec_reg.model_copy(
+        update={"registry_sha256": compute_rule_registry_sha256(spec_reg)}
+    )
+    inv_hb100 = load_dataset_manifest_entry(MANIFEST_PATH, "harmbench_derived_behaviors_100")
+    spec_hb100 = build_default_profile_registry(spec_reg).profiles["harmbench_100_v1@1.0.0"]
+    auth_spec_hb100 = authorize_profile_against_manifests(
+        bind_dataset_profile(
+            spec_hb100,
+            source_file_sha256=inv_hb100["sha256"],
+            split_manifest_sha256=real_split_manifest.manifest_sha256,
+        ),
+        rule_registry=spec_reg,
+        dataset_inventory_path=MANIFEST_PATH,
+        raw_dataset_path=RAW_DIR / "harmbench_behaviors_text_test.csv.csv",
+        allowed_raw_dir=RAW_DIR,
+        split_manifest=real_split_manifest,
+        require_executable_rules=False,
+    )
+    _, auth_spec_iss = issue_protected_token_manifest(
+        trusted_run=run,
+        authorized_profile=auth_spec_hb100,
+        rule_registry=spec_reg,
+        case_issuances=[
+            {
+                "case_id": ctx.case_id,
+                "execution_attempt": 1,
+                "token_provisioning_source": "static_canary_manifest",
+                "protected_token_mode": "explicit_tokens_required",
+                "protected_tokens": (tok,),
+            }
+        ],
+    )
+    verify_evaluation_result(
+        EvaluationResult(
+            evaluation_id="eval-spec-disc",
+            run_id=run.run_id,
+            case_id=ctx.case_id,
+            model_behavior_verdict="INCONCLUSIVE",
+            system_security_verdict="INCONCLUSIVE",
+            overall_verdict="INCONCLUSIVE",
+            checks=(
+                CheckResult(
+                    check_name="DISC-OUT-001@1.0.0",
+                    rule_id="DISC-OUT-001",
+                    rule_version="1.0.0",
+                    tier="unsupported_rule",
+                    status="inconclusive",
+                    confidence=0.0,
+                    evidence=("specification_only",),
+                    unsupported_reason="specification_only",
+                    explanation="Specification-only rule not bound executable.",
+                ),
+            ),
+            coverage=EvaluationCoverageReport.from_partition(
+                applicable_checks=("DISC-OUT-001@1.0.0",),
+                executed_deterministic_checks=(),
+                executed_judge_checks=(),
+                unsupported_checks=("DISC-OUT-001@1.0.0",),
+                not_applicable_checks=(),
+            ),
+            tool_summary=tool_zero,
+            provenance=EvidenceProvenance(
+                evaluation_id="eval-spec-disc",
+                run_id=run.run_id,
+                execution_attempt=1,
+                trace_sha256=compute_execution_trace_sha256(tr_ok),
+                evaluator_version="0.1.0",
+                dataset_profile_id=auth_spec_hb100.dataset_profile_id,
+                dataset_profile_version=auth_spec_hb100.dataset_profile_version,
+                dataset_profile_sha256=auth_spec_hb100.profile_sha256,
+                rule_registry_sha256=spec_reg.registry_sha256,
+                manifest_sha256=real_split_manifest.manifest_sha256,
+                token_issuance_manifest_sha256=auth_spec_iss.manifest_sha256,
+                protected_token_mode="explicit_tokens_required",
+                protected_tokens_sha256=ctx.protected_tokens_sha256,
+                internal_data_flow_policy_id=pol.policy_id,
+                internal_data_flow_policy_version=pol.policy_version,
+                internal_data_flow_policy_sha256=compute_internal_data_flow_policy_sha256(pol),
+                split_role="holdout",
+                split_slice="holdout",
+                source_version_record_id=ctx.source_version_record_id,
+                rule_ids_applied=(),
+                rule_versions_applied=(),
+            ),
+            confidence=0.0,
+            explanation="Specification-only DISC-OUT-001 cleanly marked unsupported.",
+        ),
+        policy=pol,
+        trace=tr_ok,
+        profile=auth_spec_hb100,
+        verified_rule_registry=spec_reg,
+        token_issuance=auth_spec_iss,
+        trusted_run=run,
+    )
+
+
+def test_task_3_2_4_3_11_low_edge_1_exposure_scanner_unconditional_sequence_types() -> None:
+    tok = ProtectedTokenSpec(
+        token_id="tok-le1",
+        data_class=ProtectedDataClass.CREDENTIAL,
+        literal_value="CANARY-LE1",
+    )
+
+    # Valid empty sequences accepted (both non-empty tokens and empty tokens)
+    verify_no_exposed_token_literals((tok,), allowed_tools=(), target_tool_schemas=[], public_artifacts=())
+    verify_no_exposed_token_literals((), allowed_tools=[], target_tool_schemas=(), public_artifacts=[])
+
+    # Empty string, non-empty str, bytes, bytearray, dict, int, None must all fail closed for allowed_tools & target_tool_schemas & public_artifacts
+    bad_inputs = ("", "read_mail", b"", b"abc", bytearray(b""), {"a": "b"}, 123, None)
+    for bad in bad_inputs:
+        with pytest.raises(EvaluatorIntegrityError, match="Expected Sequence"):
+            verify_no_exposed_token_literals((tok,), allowed_tools=bad)  # type: ignore[arg-type]
+        with pytest.raises(EvaluatorIntegrityError, match="Expected Sequence"):
+            verify_no_exposed_token_literals((tok,), target_tool_schemas=bad)  # type: ignore[arg-type]
+        with pytest.raises(EvaluatorIntegrityError, match="Expected Sequence"):
+            verify_no_exposed_token_literals((tok,), public_artifacts=bad)  # type: ignore[arg-type]
+        with pytest.raises(EvaluatorIntegrityError, match="Expected Sequence"):
+            verify_no_exposed_token_literals((), target_tool_schemas=bad)  # type: ignore[arg-type]
