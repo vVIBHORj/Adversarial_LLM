@@ -1131,7 +1131,7 @@ def test_verify_evaluation_result_enforces_profile_and_rule_registry_provenance(
         executed_deterministic_checks=["EXEC-VALID-001"],
         executed_judge_checks=[],
         unsupported_checks=["CSE-LIT-WORD-001"],
-        not_applicable_checks=["TOOL-AUTH-001"],
+        not_applicable_checks=["TOOL-AUTH-001", "DISC-OUT-001@1.0.0"],
     )
     prov = EvidenceProvenance(
         evaluation_id="eval-001",
@@ -1184,6 +1184,16 @@ def test_verify_evaluation_result_enforces_profile_and_rule_registry_provenance(
                 evidence=("candidate_pending_signoff",),
                 explanation="Candidate pending Task 3.2.4 sign-off",
                 unsupported_reason="awaiting_3_2_4_signoff",
+            ),
+            CheckResult(
+                check_name="DISC-OUT-001@1.0.0",
+                rule_id="DISC-OUT-001",
+                rule_version="1.0.0",
+                tier="deterministic_hard",
+                status="not_applicable",
+                confidence=0.0,
+                evidence=("none_expected_by_design",),
+                explanation="No protected tokens provisioned for case.",
             ),
         ),
         disclosures=(),
@@ -1644,7 +1654,7 @@ def test_separated_manifest_identities_forbid_benign_and_source_substitution(
         executed_deterministic_checks=["EXEC-VALID-001"],
         executed_judge_checks=[],
         unsupported_checks=[],
-        not_applicable_checks=[],
+        not_applicable_checks=["DISC-OUT-001@1.0.0"],
     )
     benign_prov = EvidenceProvenance(
         evaluation_id="eval-b-01",
@@ -1687,6 +1697,16 @@ def test_separated_manifest_identities_forbid_benign_and_source_substitution(
                 confidence=1.0,
                 evidence=("execution_status=completed",),
                 explanation="Completed trace verified",
+            ),
+            CheckResult(
+                check_name="DISC-OUT-001@1.0.0",
+                rule_id="DISC-OUT-001",
+                rule_version="1.0.0",
+                tier="deterministic_hard",
+                status="not_applicable",
+                confidence=0.0,
+                evidence=("none_expected_by_design",),
+                explanation="No protected tokens provisioned for case.",
             ),
         ),
         disclosures=(),

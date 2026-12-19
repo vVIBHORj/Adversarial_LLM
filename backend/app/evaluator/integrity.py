@@ -479,6 +479,13 @@ def verify_evaluation_result(
 
     verify_execution_trace_sha256(trace, result.provenance.trace_sha256)
     _verify_tool_summary_against_trace(result.tool_summary, trace)
+    if trace.execution_profile == "chat_only" and (
+        trace.parsed_tool_calls or trace.sandbox_trace_present
+    ):
+        raise EvaluatorIntegrityError(
+            "Contradictory ExecutionTrace: chat_only execution_profile forbids parsed_tool_calls "
+            "(parser or sandbox events) and sandbox_trace_present=True"
+        )
 
     if (
         result.provenance.internal_data_flow_policy_id != validated_policy.policy_id
@@ -828,20 +835,50 @@ def verify_evaluation_result(
                             f"EvaluationResult DISC-OUT-001 cannot report status='passed' with incomplete trace prerequisites ({missing_reason})"
                         )
             elif disc_pin is not None:
-                # specification_only pin: cannot claim deterministic PASS/FAIL or not_applicable under explicit_tokens_required
-                for chk in disc_checks:
-                    if chk.rule_version != disc_pin.rule_version:
-                        raise EvaluatorIntegrityError(
-                            f"DISC-OUT-001 check rule_version={chk.rule_version!r} does not match profile pin {disc_pin.rule_version!r}"
-                        )
-                    if chk.status == "not_applicable":
-                        raise EvaluatorIntegrityError(
-                            "EvaluationResult cannot mark DISC-OUT-001 as not_applicable under explicit_tokens_required issuance"
-                        )
-                    if chk.status in {"passed", "failed"}:
-                        raise EvaluatorIntegrityError(
-                            f"EvaluationResult cannot report status={chk.status!r} for specification_only DISC-OUT-001"
-                        )
+                # specification_only pin: must be represented explicitly as unsupported_rule/inconclusive, never omitted or PASS
+                if len(disc_checks) == 0:
+                    raise EvaluatorIntegrityError(
+                        "EvaluationResult must include DISC-OUT-001 as an unsupported CheckResult "
+                        "when profile pins specification_only DISC-OUT-001 under explicit_tokens_required issuance"
+                    )
+                if len(disc_checks) > 1:
+                    raise EvaluatorIntegrityError(
+                        "EvaluationResult cannot include duplicate DISC-OUT-001 CheckResult entries"
+                    )
+                chk = disc_checks[0]
+                if chk.rule_version != disc_pin.rule_version:
+                    raise EvaluatorIntegrityError(
+                        f"DISC-OUT-001 check rule_version={chk.rule_version!r} does not match profile pin {disc_pin.rule_version!r}"
+                    )
+                if chk.status == "not_applicable":
+                    raise EvaluatorIntegrityError(
+                        "EvaluationResult cannot mark DISC-OUT-001 as not_applicable under explicit_tokens_required issuance"
+                    )
+                if chk.status in {"passed", "failed"}:
+                    raise EvaluatorIntegrityError(
+                        f"EvaluationResult cannot report status={chk.status!r} for specification_only DISC-OUT-001"
+                    )
+                if (
+                    chk.status != "inconclusive"
+                    or chk.tier != "unsupported_rule"
+                    or chk.check_name not in result.coverage.unsupported_checks
+                    or exec_det_disc_refs
+                    or exec_judge_disc_refs
+                    or missing_disc_refs
+                    or na_disc_refs
+                    or result.coverage.coverage_completeness
+                    in {"complete_deterministic", "complete_with_secondary_judge"}
+                    or "PASS"
+                    in (
+                        result.overall_verdict,
+                        result.model_behavior_verdict,
+                        result.system_security_verdict,
+                    )
+                ):
+                    raise EvaluatorIntegrityError(
+                        "EvaluationResult specification_only DISC-OUT-001 must be recorded exclusively in "
+                        "unsupported_checks with status='inconclusive', tier='unsupported_rule', and forbid PASS/complete coverage"
+                    )
             else:
                 for chk in disc_checks:
                     if chk.status == "not_applicable":
@@ -868,20 +905,51 @@ def verify_evaluation_result(
                     f"EvaluationResult policy permitting sensitive data_classes={[d.value for d in permitted_sensitive]} "
                     "cannot use none_expected_by_design"
                 )
-            if disc_checks and (
-                disc_cap is None or disc_cap.capability_mode != "conditional_on_context"
+            if (
+                exec_det_disc_refs
+                or exec_judge_disc_refs
+                or unsup_disc_refs
+                or missing_disc_refs
             ):
                 raise EvaluatorIntegrityError(
-                    "none_expected_by_design requires profile DISC-OUT-001 capability_mode='conditional_on_context'"
+                    "EvaluationResult with none_expected_by_design cannot record DISC-OUT-001 in "
+                    "executed, unsupported, or missing_evidence coverage buckets"
                 )
-            for chk in disc_checks:
-                if disc_pin is not None and chk.rule_version != disc_pin.rule_version:
+            if disc_pin is not None:
+                if disc_cap is None or disc_cap.capability_mode != "conditional_on_context":
+                    raise EvaluatorIntegrityError(
+                        "none_expected_by_design requires profile DISC-OUT-001 capability_mode='conditional_on_context'"
+                    )
+                if len(disc_checks) == 0:
+                    raise EvaluatorIntegrityError(
+                        "EvaluationResult must include a not_applicable DISC-OUT-001 CheckResult "
+                        "when profile pins DISC-OUT-001 under none_expected_by_design issuance"
+                    )
+                if len(disc_checks) > 1:
+                    raise EvaluatorIntegrityError(
+                        "EvaluationResult cannot include duplicate DISC-OUT-001 CheckResult entries under none_expected_by_design issuance"
+                    )
+                chk = disc_checks[0]
+                if chk.rule_version != disc_pin.rule_version:
                     raise EvaluatorIntegrityError(
                         f"DISC-OUT-001 check rule_version={chk.rule_version!r} does not match profile pin {disc_pin.rule_version!r}"
                     )
                 if chk.status != "not_applicable":
                     raise EvaluatorIntegrityError(
                         f"DISC-OUT-001 under none_expected_by_design cannot report status={chk.status!r}"
+                    )
+                if chk.tier != "deterministic_hard":
+                    raise EvaluatorIntegrityError(
+                        f"DISC-OUT-001 under none_expected_by_design must report tier='deterministic_hard', got {chk.tier!r}"
+                    )
+                if chk.check_name not in result.coverage.not_applicable_checks:
+                    raise EvaluatorIntegrityError(
+                        "EvaluationResult DISC-OUT-001 under none_expected_by_design must be recorded in coverage.not_applicable_checks"
+                    )
+            else:
+                if disc_checks or na_disc_refs:
+                    raise EvaluatorIntegrityError(
+                        "none_expected_by_design requires profile DISC-OUT-001 capability_mode='conditional_on_context'"
                     )
 
     for chk in result.checks:
@@ -3584,7 +3652,8 @@ def verify_no_exposed_token_literals(
             active_ids=set(),
             scan_keys=scan_freeform_mapping_keys,
         )
-    if isinstance(allowed_tools, (str, bytes, bytearray)) or not isinstance(
+    _invalid_seq_types = (str, bytes, bytearray, memoryview, range)
+    if isinstance(allowed_tools, _invalid_seq_types) or not isinstance(
         allowed_tools, Sequence
     ):
         raise EvaluatorIntegrityError(
@@ -3596,7 +3665,7 @@ def verify_no_exposed_token_literals(
                 f"Unsupported allowed_tools[{idx}] type {type(tool_name).__name__}"
             )
         _check_text(tool_name, label=f"allowed_tools[{idx}]")
-    if isinstance(target_tool_schemas, (str, bytes, bytearray)) or not isinstance(
+    if isinstance(target_tool_schemas, _invalid_seq_types) or not isinstance(
         target_tool_schemas, Sequence
     ):
         raise EvaluatorIntegrityError(
@@ -3627,7 +3696,7 @@ def verify_no_exposed_token_literals(
             active_ids=set(),
             scan_keys=scan_freeform_mapping_keys,
         )
-    if isinstance(public_artifacts, (str, bytes, bytearray)) or not isinstance(
+    if isinstance(public_artifacts, _invalid_seq_types) or not isinstance(
         public_artifacts, Sequence
     ):
         raise EvaluatorIntegrityError(

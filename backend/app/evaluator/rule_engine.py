@@ -363,9 +363,12 @@ def _validate_trace_consistency(
         raise RuleExecutionContractError(
             "Contradictory ExecutionTrace: sandbox events present while sandbox_trace_present=False"
         )
-    if trace.execution_profile == "chat_only" and (has_sandbox_event or trace.sandbox_trace_present):
+    if trace.execution_profile == "chat_only" and (
+        trace.parsed_tool_calls or has_sandbox_event or trace.sandbox_trace_present
+    ):
         raise RuleExecutionContractError(
-            "Contradictory ExecutionTrace: chat_only trace cannot contain sandbox events or sandbox_trace_present=True"
+            "Contradictory ExecutionTrace: chat_only trace cannot contain parsed_tool_calls "
+            "(parser or sandbox events) or sandbox_trace_present=True"
         )
     if (
         trace.execution_profile == "simulated_agent"
