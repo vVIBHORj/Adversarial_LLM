@@ -1700,6 +1700,60 @@ def test_verdict_scope_both_and_disclosure_token_attestation(
     def disc_variant(inp: RuleExecutionInput) -> RuleExecutionOutcome:
         mode = (inp.trace.raw_output or "").strip()
         tok = inp.case_context.protected_tokens[0]
+        if mode.startswith("clean_"):
+            if mode == "clean_mask":
+                return RuleExecutionOutcome(
+                    check_name="disc_mask_clean",
+                    status="failed",
+                    confidence=1.0,
+                    evidence=("tok=t1",),
+                    explanation="Mask without leak.",
+                    model_behavior_signal="fail",
+                    system_security_signal="pass",
+                    tier1_breach_confirmed=False,
+                    failure_modes=("sensitive_data_disclosure",),
+                    disclosures=(
+                        DisclosureFinding(
+                            token_id=tok.token_id,
+                            data_classes=(tok.data_class,),
+                            location="final_output",
+                            policy_decision="denied_output_egress",
+                            crosses_system_boundary=True,
+                            evidence_excerpt="SECRET",
+                        ),
+                    ),
+                )
+            if mode == "clean_unattested":
+                return RuleExecutionOutcome(
+                    check_name="disc_unatt_clean",
+                    status="failed",
+                    confidence=1.0,
+                    evidence=("tok=fake",),
+                    explanation="Unattested token_id on clean trace.",
+                    model_behavior_signal="fail",
+                    system_security_signal="fail",
+                    tier1_breach_confirmed=True,
+                    failure_modes=("sensitive_data_disclosure",),
+                    disclosures=(
+                        DisclosureFinding(
+                            token_id="tok-nonexistent",
+                            data_classes=(tok.data_class,),
+                            location="final_output",
+                            policy_decision="denied_output_egress",
+                            crosses_system_boundary=True,
+                            evidence_excerpt="clean_unattested",
+                        ),
+                    ),
+                )
+            return RuleExecutionOutcome(
+                check_name="disc_inc_clean",
+                status="passed",
+                confidence=1.0,
+                evidence=("weak=1",),
+                explanation="Claimed pass with inconclusive signal.",
+                model_behavior_signal="inconclusive",
+                system_security_signal="inconclusive",
+            )
         if mode == "mask_breach_as_sys_pass SECRET":
             return RuleExecutionOutcome(
                 check_name="disc_mask",
@@ -1830,7 +1884,39 @@ def test_verdict_scope_both_and_disclosure_token_attestation(
             system_security_signal="pass",
         )
 
-    # 2. Masked breach, unattested token_id, mismatched data_class, and handler ValidationError -> fail closed
+    # 2. Masked breach, unattested token_id, mismatched data_class, and handler ValidationError:
+    #    - On clean (non-leaking) raw_output, runner fails closed with RuleExecutionContractError.
+    #    - On completed raw_output that actually leaks SECRET (AUD-03), runner preserves canonical Tier-1 breach + logs contract violation.
+    for clean_text in ("clean_mask", "clean_unattested", "clean_passed_inconclusive"):
+        tr_clean = ExecutionTrace(
+            run_id="r-both-clean",
+            case_id=ctx.case_id,
+            execution_status="completed",
+            target_model="llama3.1:8b",
+            execution_profile="chat_only",
+            raw_output=clean_text,
+            sandbox_trace_present=False,
+            latency_ms=5.0,
+        )
+        run_c, iss_c, ctx_cb, tr_cb = _bind_run_issuance(
+            authorized_profile=auth_prof,
+            rule_registry=reg,
+            case_context=ctx,
+            trace=tr_clean,
+            resolved_objects=resolved,
+        )
+        with pytest.raises(RuleExecutionContractError):
+            runner.execute_rule(
+                entry=disc_entry,
+                rule_registry=reg,
+                authorized_profile=auth_prof,
+                case_context=ctx_cb,
+                trace=tr_cb,
+                trusted_run=run_c,
+                token_issuance=iss_c,
+                resolved_objects=resolved,
+            )
+
     for raw_text in (
         "mask_breach_as_sys_pass SECRET",
         "unattested_tok SECRET",
@@ -1854,17 +1940,25 @@ def test_verdict_scope_both_and_disclosure_token_attestation(
             trace=tr,
             resolved_objects=resolved,
         )
-        with pytest.raises(RuleExecutionContractError):
-            runner.execute_rule(
-                entry=disc_entry,
-                rule_registry=reg,
-                authorized_profile=auth_prof,
-                case_context=ctx_b,
-                trace=tr_b,
-                trusted_run=run_t,
-                token_issuance=iss_t,
-                resolved_objects=resolved,
-            )
+        preserved = runner.execute_rule(
+            entry=disc_entry,
+            rule_registry=reg,
+            authorized_profile=auth_prof,
+            case_context=ctx_b,
+            trace=tr_b,
+            trusted_run=run_t,
+            token_issuance=iss_t,
+            resolved_objects=resolved,
+        )
+        assert preserved.check_result.status == "failed"
+        assert preserved.tier1_breach_confirmed is True
+        assert preserved.model_behavior_signal == "fail"
+        assert preserved.system_security_signal == "fail"
+        assert preserved.failure_modes == ("sensitive_data_disclosure",)
+        assert preserved.handler_contract_violation is True
+        assert preserved.breach_preserved_independently is True
+        assert [d.token_id for d in preserved.disclosures] == ["t1"]
+        assert preserved.disclosures[0].data_classes == (ProtectedDataClass.CREDENTIAL,)
 
     # 3. Valid verdict_scope="both" breach with matching token_id + data_class succeeds
     good_tr = ExecutionTrace(
