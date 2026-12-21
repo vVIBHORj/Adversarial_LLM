@@ -16,7 +16,9 @@ import textwrap
 import types
 import uuid
 from collections import deque
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from enum import Enum
 from pathlib import Path
@@ -42,6 +44,13 @@ from backend.app.evaluator._canonical import (
     canonical_json_dumps,
     compute_canonical_sha256,
     to_json_dict,
+)
+from backend.app.evaluator.builtin_pins import (
+    BUILTIN_EXECUTABLE_PREFIX,
+    BUILTIN_EXECUTABLE_RULE_PINS,
+    BUILTIN_PINNED_ENTRYPOINTS,
+    BUILTIN_RULE_REGISTRY_ID,
+    BuiltinExecutableRulePin,
 )
 from backend.app.evaluator.profiles import (
     ALL_ADVERSARIAL_PROFILE_DATASETS,
@@ -1982,11 +1991,11 @@ def _inspect_function_defaults(
             used_declared_refs[matched_ref] = _serialize_declared_non_callable(d_val)
 
 
-def _build_closure_snapshot(
+def _build_closure_snapshot_with_entry(
     manifest: RuleArtifactManifest,
     *,
     resolved_objects: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], Any]:
     if manifest.artifact_state != "bound_executable":
         raise EvaluatorIntegrityError(
             f"Executable closure verification requires artifact_state='bound_executable', got {manifest.artifact_state!r}"
@@ -2204,7 +2213,7 @@ def _build_closure_snapshot(
         if not (inspect.isfunction(dep_val) or inspect.isclass(dep_val)) and dep_ref not in used_declared_refs:
             used_declared_refs[dep_ref] = _serialize_declared_non_callable(dep_val)
 
-    return {
+    snapshot = {
         "artifact_state": manifest.artifact_state,
         "entrypoint": manifest.entrypoint,
         "approved_stdlib_modules": sorted(manifest.approved_stdlib_modules),
@@ -2215,6 +2224,56 @@ def _build_closure_snapshot(
             k: used_declared_refs[k] for k in sorted(used_declared_refs)
         },
     }
+    return snapshot, entry_obj
+
+
+def _build_closure_snapshot(
+    manifest: RuleArtifactManifest,
+    *,
+    resolved_objects: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    snapshot, _ = _build_closure_snapshot_with_entry(
+        manifest, resolved_objects=resolved_objects
+    )
+    return snapshot
+
+
+def _verify_builtin_manifest_closure_pin(
+    manifest: RuleArtifactManifest,
+    *,
+    resolved_objects: Mapping[str, Any] | None = None,
+) -> None:
+    if (
+        manifest.entrypoint not in BUILTIN_PINNED_ENTRYPOINTS
+        and not manifest.entrypoint.startswith(BUILTIN_EXECUTABLE_PREFIX)
+    ):
+        return
+    if resolved_objects is not None and manifest.entrypoint in resolved_objects:
+        raise EvaluatorIntegrityError(
+            f"resolved_objects cannot override built-in rule entrypoint {manifest.entrypoint!r}"
+        )
+    matching = [
+        pin for pin in BUILTIN_EXECUTABLE_RULE_PINS.values() if pin.entrypoint == manifest.entrypoint
+    ]
+    if len(matching) != 1:
+        raise EvaluatorIntegrityError(
+            f"Built-in rule entrypoint {manifest.entrypoint!r} has no unique reviewed static pin"
+        )
+    pin = matching[0]
+    if (
+        manifest.declared_dependencies != pin.declared_dependencies
+        or manifest.approved_stdlib_modules != pin.approved_stdlib_modules
+        or manifest.specification_sha256 != pin.specification_sha256
+        or manifest.implementation_artifact_sha256 != pin.implementation_artifact_sha256
+    ):
+        raise EvaluatorIntegrityError(
+            f"Built-in RuleArtifactManifest for {pin.rule_id}@{pin.rule_version} does not match static pin"
+        )
+    cfg_sha = compute_canonical_sha256(to_json_dict(manifest.config_payload))
+    if cfg_sha != pin.specification_sha256:
+        raise EvaluatorIntegrityError(
+            f"Built-in RuleArtifactManifest config_payload SHA-256 mismatch for {pin.rule_id}@{pin.rule_version}"
+        )
 
 
 def compute_rule_artifact_closure_sha256(
@@ -2235,17 +2294,12 @@ def compute_rule_artifact_closure_sha256(
     return hashlib.sha256(canonical_json_dumps(snapshot).encode("utf-8")).hexdigest()
 
 
-def verify_rule_artifact_closure(
+def _verify_rule_artifact_closure_with_entry(
     manifest: RuleArtifactManifest,
     *,
     expected_specification_sha256: str | None = None,
     resolved_objects: Mapping[str, Any] | None = None,
-) -> RuleArtifactManifest:
-    """Fail-closed closure verification for a bound_executable RuleArtifactManifest.
-
-    Security boundary: Verifies AST/dependency closure and SHA-256 consistency against
-    declared artifacts; not a process or memory sandbox for untrusted code execution.
-    """
+) -> tuple[RuleArtifactManifest, Any]:
     if not isinstance(manifest, RuleArtifactManifest):
         raise EvaluatorIntegrityError(
             f"Expected RuleArtifactManifest, got {type(manifest).__name__}"
@@ -2258,6 +2312,7 @@ def verify_rule_artifact_closure(
         raise EvaluatorIntegrityError(
             "Executable RuleArtifactManifest requires implementation_artifact_sha256 and no specification_marker_sha256"
         )
+    _verify_builtin_manifest_closure_pin(manifest, resolved_objects=resolved_objects)
     if (
         expected_specification_sha256 is not None
         and manifest.specification_sha256 != expected_specification_sha256
@@ -2266,15 +2321,35 @@ def verify_rule_artifact_closure(
             f"RuleArtifactManifest specification_sha256 mismatch: expected {expected_specification_sha256}, "
             f"got {manifest.specification_sha256}"
         )
-    computed = compute_rule_artifact_closure_sha256(
+    snapshot, entry_obj = _build_closure_snapshot_with_entry(
         manifest, resolved_objects=resolved_objects
     )
+    computed = hashlib.sha256(canonical_json_dumps(snapshot).encode("utf-8")).hexdigest()
     if computed != manifest.implementation_artifact_sha256:
         raise EvaluatorIntegrityError(
             f"RuleArtifactManifest implementation_artifact_sha256 mismatch: "
             f"expected {manifest.implementation_artifact_sha256}, computed {computed}"
         )
-    return manifest
+    return manifest, entry_obj
+
+
+def verify_rule_artifact_closure(
+    manifest: RuleArtifactManifest,
+    *,
+    expected_specification_sha256: str | None = None,
+    resolved_objects: Mapping[str, Any] | None = None,
+) -> RuleArtifactManifest:
+    """Fail-closed closure verification for a bound_executable RuleArtifactManifest.
+
+    Security boundary: Verifies AST/dependency closure and SHA-256 consistency against
+    declared artifacts; not a process or memory sandbox for untrusted code execution.
+    """
+    verified, _ = _verify_rule_artifact_closure_with_entry(
+        manifest,
+        expected_specification_sha256=expected_specification_sha256,
+        resolved_objects=resolved_objects,
+    )
+    return verified
 
 
 _PROFILE_AUTHORIZATION_SEAL = object()
@@ -2531,12 +2606,216 @@ class AuthorizedEvaluationProfileRegistry:
         return self.get_authorized_profile(key)
 
 
-def _verify_entry_executable_closure(
+_SYNTHETIC_TEST_SCOPE_SEAL = object()
+_SYNTHETIC_TEST_RULE_SCOPE: ContextVar[tuple[object, frozenset[str], frozenset[int]] | None] = (
+    ContextVar("synthetic_test_rule_scope", default=None)
+)
+
+
+@contextmanager
+def _synthetic_test_rule_harness(
+    *,
+    registry_ids: Iterable[str],
+    resolved_objects: Mapping[str, Any],
+):
+    """Test-only synthetic rule harness isolated strictly to active pytest sessions.
+
+    This helper is deliberately excluded from `backend.app.evaluator.__all__` and
+    cannot override `core_evaluator_rules_v1`, `backend.app.evaluator.rules.*`, or
+    pinned `backend.app.*` targets.
+    """
+    if "pytest" not in sys.modules:
+        raise EvaluatorIntegrityError(
+            "_synthetic_test_rule_harness is strictly restricted to active pytest sessions"
+        )
+    reg_ids = frozenset(str(rid).strip() for rid in registry_ids if str(rid).strip())
+    if not reg_ids:
+        raise EvaluatorIntegrityError(
+            "_synthetic_test_rule_harness requires at least one explicit custom registry_id"
+        )
+    if BUILTIN_RULE_REGISTRY_ID in reg_ids:
+        raise EvaluatorIntegrityError(
+            f"_synthetic_test_rule_harness cannot include built-in registry {BUILTIN_RULE_REGISTRY_ID!r}"
+        )
+    if not isinstance(resolved_objects, Mapping) or not resolved_objects:
+        raise EvaluatorIntegrityError(
+            "_synthetic_test_rule_harness requires non-empty resolved_objects"
+        )
+    for ref in resolved_objects:
+        if ref in BUILTIN_PINNED_ENTRYPOINTS or ref.startswith(BUILTIN_EXECUTABLE_PREFIX):
+            raise EvaluatorIntegrityError(
+                f"_synthetic_test_rule_harness cannot override built-in rule entrypoint {ref!r}"
+            )
+    handler_ids = frozenset(id(val) for val in resolved_objects.values())
+    prev = _SYNTHETIC_TEST_RULE_SCOPE.get()
+    if prev is not None and prev[0] is _SYNTHETIC_TEST_SCOPE_SEAL:
+        reg_ids = reg_ids | prev[1]
+        handler_ids = handler_ids | prev[2]
+    token = _SYNTHETIC_TEST_RULE_SCOPE.set((_SYNTHETIC_TEST_SCOPE_SEAL, reg_ids, handler_ids))
+    try:
+        yield
+    finally:
+        _SYNTHETIC_TEST_RULE_SCOPE.reset(token)
+
+
+def _is_authorized_synthetic_test_rule(
     entry: RuleRegistryEntry,
     *,
+    rule_registry: RuleRegistry | None,
+    resolved_objects: Mapping[str, Any] | None,
+) -> bool:
+    if "pytest" not in sys.modules:
+        return False
+    scope = _SYNTHETIC_TEST_RULE_SCOPE.get()
+    if scope is None or scope[0] is not _SYNTHETIC_TEST_SCOPE_SEAL:
+        return False
+    _, scoped_reg_ids, scoped_handler_ids = scope
+    if rule_registry is None or rule_registry.rule_registry_id == BUILTIN_RULE_REGISTRY_ID:
+        return False
+    if rule_registry.rule_registry_id not in scoped_reg_ids:
+        return False
+    ep = entry.artifact_manifest.entrypoint
+    if ep in BUILTIN_PINNED_ENTRYPOINTS or ep.startswith(BUILTIN_EXECUTABLE_PREFIX):
+        return False
+    key = f"{entry.rule_id}@{entry.rule_version}"
+    if key in BUILTIN_EXECUTABLE_RULE_PINS and ep.startswith("backend.app."):
+        return False
+    if resolved_objects is None or ep not in resolved_objects:
+        return False
+    return id(resolved_objects[ep]) in scoped_handler_ids
+
+
+def verify_builtin_executable_rule_pin(
+    entry: RuleRegistryEntry,
+    *,
+    rule_registry: RuleRegistry | None = None,
+    resolved_objects: Mapping[str, Any] | None = None,
+) -> BuiltinExecutableRulePin | None:
+    """Verify a bound_executable RuleRegistryEntry against static reviewed built-in pins."""
+    if not isinstance(entry, RuleRegistryEntry):
+        raise EvaluatorIntegrityError(
+            f"Expected RuleRegistryEntry, got {type(entry).__name__}"
+        )
+    art = entry.artifact_manifest
+    if art.artifact_state != "bound_executable":
+        raise EvaluatorIntegrityError(
+            f"Built-in executable pin verification requires artifact_state='bound_executable', got {art.artifact_state!r}"
+        )
+    if _is_authorized_synthetic_test_rule(
+        entry,
+        rule_registry=rule_registry,
+        resolved_objects=resolved_objects,
+    ):
+        return None
+
+    key = f"{entry.rule_id}@{entry.rule_version}"
+    pin = BUILTIN_EXECUTABLE_RULE_PINS.get(key)
+    if pin is None:
+        raise EvaluatorIntegrityError(
+            f"Executable rule {key!r} has no reviewed static artifact pin in BUILTIN_EXECUTABLE_RULE_PINS"
+        )
+    if compute_canonical_sha256(pin, exclude_fields={"entry_pin_sha256"}) != pin.entry_pin_sha256:
+        raise EvaluatorIntegrityError(
+            f"Built-in static pin {key!r} failed internal entry_pin_sha256 verification"
+        )
+    if resolved_objects is not None and art.entrypoint in resolved_objects:
+        raise EvaluatorIntegrityError(
+            f"resolved_objects cannot override built-in pinned rule entrypoint {art.entrypoint!r}"
+        )
+    if (
+        entry.rule_id != pin.rule_id
+        or entry.rule_version != pin.rule_version
+        or entry.family_id != pin.family_id
+        or entry.tier != pin.tier
+        or entry.verdict_scope != pin.verdict_scope
+        or art.artifact_state != pin.artifact_state
+        or art.entrypoint != pin.entrypoint
+        or art.declared_dependencies != pin.declared_dependencies
+        or art.approved_stdlib_modules != pin.approved_stdlib_modules
+        or art.specification_sha256 != pin.specification_sha256
+        or art.implementation_artifact_sha256 != pin.implementation_artifact_sha256
+    ):
+        raise EvaluatorIntegrityError(
+            f"Built-in executable rule {key!r} does not match reviewed static pin"
+        )
+    cfg_sha = compute_canonical_sha256(to_json_dict(art.config_payload))
+    if cfg_sha != pin.specification_sha256:
+        raise EvaluatorIntegrityError(
+            f"Built-in executable rule {key!r} config_payload SHA-256 does not match static specification pin"
+        )
+    return pin
+
+
+_EXECUTABLE_RULE_AUTHORIZATION_SEAL = object()
+
+
+class AuthorizedExecutableRule:
+    """Slotted immutable wrapper binding an authorized RuleRegistryEntry to its verified callable."""
+
+    __slots__ = (
+        "_entry",
+        "_handler",
+        "_rule_registry_sha256",
+        "_profile_sha256",
+        "_closure_sha256",
+        "_seal",
+    )
+
+    def __init__(
+        self,
+        *,
+        entry: RuleRegistryEntry,
+        handler: Callable[..., Any],
+        rule_registry_sha256: str,
+        profile_sha256: str,
+        closure_sha256: str,
+        seal: object,
+    ) -> None:
+        if seal is not _EXECUTABLE_RULE_AUTHORIZATION_SEAL:
+            raise EvaluatorIntegrityError(
+                "AuthorizedExecutableRule must be constructed via authorize_executable_rule()"
+            )
+        object.__setattr__(self, "_entry", entry)
+        object.__setattr__(self, "_handler", handler)
+        object.__setattr__(self, "_rule_registry_sha256", rule_registry_sha256)
+        object.__setattr__(self, "_profile_sha256", profile_sha256)
+        object.__setattr__(self, "_closure_sha256", closure_sha256)
+        object.__setattr__(self, "_seal", seal)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise EvaluatorIntegrityError("AuthorizedExecutableRule is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise EvaluatorIntegrityError("AuthorizedExecutableRule is immutable")
+
+    @property
+    def entry(self) -> RuleRegistryEntry:
+        return self._entry
+
+    @property
+    def handler(self) -> Callable[..., Any]:
+        return self._handler
+
+    @property
+    def rule_registry_sha256(self) -> str:
+        return self._rule_registry_sha256
+
+    @property
+    def profile_sha256(self) -> str:
+        return self._profile_sha256
+
+    @property
+    def closure_sha256(self) -> str:
+        return self._closure_sha256
+
+
+def _verify_entry_executable_closure_with_handler(
+    entry: RuleRegistryEntry,
+    *,
+    rule_registry: RuleRegistry | None = None,
     expected_specification_sha256: str | None = None,
     resolved_objects: Mapping[str, Any] | None = None,
-) -> RuleRegistryEntry:
+) -> tuple[RuleRegistryEntry, Callable[..., Any]]:
     art = entry.artifact_manifest
     if art.artifact_state != "bound_executable":
         raise EvaluatorIntegrityError(
@@ -2551,12 +2830,37 @@ def _verify_entry_executable_closure(
         raise EvaluatorIntegrityError(
             f"Rule {entry.rule_id}@{entry.rule_version} cannot use a specification-only digest as executable artifact SHA-256"
         )
-    verify_rule_artifact_closure(
+    verify_builtin_executable_rule_pin(
+        entry,
+        rule_registry=rule_registry,
+        resolved_objects=resolved_objects,
+    )
+    _, entry_obj = _verify_rule_artifact_closure_with_entry(
         art,
         expected_specification_sha256=expected_specification_sha256,
         resolved_objects=resolved_objects,
     )
-    return entry
+    if not callable(entry_obj):
+        raise EvaluatorIntegrityError(
+            f"Executable rule entrypoint {art.entrypoint!r} is not callable"
+        )
+    return entry, entry_obj
+
+
+def _verify_entry_executable_closure(
+    entry: RuleRegistryEntry,
+    *,
+    rule_registry: RuleRegistry | None = None,
+    expected_specification_sha256: str | None = None,
+    resolved_objects: Mapping[str, Any] | None = None,
+) -> RuleRegistryEntry:
+    verified_entry, _ = _verify_entry_executable_closure_with_handler(
+        entry,
+        rule_registry=rule_registry,
+        expected_specification_sha256=expected_specification_sha256,
+        resolved_objects=resolved_objects,
+    )
+    return verified_entry
 
 
 def _unwrap_authorized_profile(
@@ -2660,7 +2964,7 @@ def _unwrap_authorized_profile(
     )
 
 
-def verify_rule_executable_authorization(
+def authorize_executable_rule(
     entry: RuleRegistryEntry,
     *,
     rule_registry: RuleRegistry,
@@ -2670,8 +2974,8 @@ def verify_rule_executable_authorization(
     expected_benign_manifest_sha256: str | None = None,
     expected_specification_sha256: str | None = None,
     resolved_objects: Mapping[str, Any] | None = None,
-) -> RuleRegistryEntry:
-    """Authorize executable dispatch ONLY with verified registry, manifest, and profile bindings."""
+) -> AuthorizedExecutableRule:
+    """Authorize executable dispatch and bind the exact verified callable to prevent Gate 1->5 TOCTOU."""
     if not isinstance(entry, RuleRegistryEntry):
         raise EvaluatorIntegrityError(
             f"Expected RuleRegistryEntry, got {type(entry).__name__}"
@@ -2714,11 +3018,46 @@ def verify_rule_executable_authorization(
         raise EvaluatorIntegrityError(
             f"Rule {key!r} is not actively pinned as bound_executable under authorized profile {auth_prof.dataset_profile_id!r}"
         )
-    return _verify_entry_executable_closure(
+    verified_entry, verified_handler = _verify_entry_executable_closure_with_handler(
         entry,
+        rule_registry=rule_registry,
         expected_specification_sha256=expected_specification_sha256,
         resolved_objects=resolved_objects,
     )
+    impl_sha = verified_entry.artifact_manifest.implementation_artifact_sha256
+    assert impl_sha is not None
+    return AuthorizedExecutableRule(
+        entry=verified_entry,
+        handler=verified_handler,
+        rule_registry_sha256=rule_registry.registry_sha256,
+        profile_sha256=auth_prof.profile_sha256,
+        closure_sha256=impl_sha,
+        seal=_EXECUTABLE_RULE_AUTHORIZATION_SEAL,
+    )
+
+
+def verify_rule_executable_authorization(
+    entry: RuleRegistryEntry,
+    *,
+    rule_registry: RuleRegistry,
+    profile: DatasetEvaluationProfile | AuthorizedDatasetProfile,
+    expected_source_file_sha256: str | None = None,
+    expected_split_manifest_sha256: str | None = None,
+    expected_benign_manifest_sha256: str | None = None,
+    expected_specification_sha256: str | None = None,
+    resolved_objects: Mapping[str, Any] | None = None,
+) -> RuleRegistryEntry:
+    """Authorize executable dispatch ONLY with verified registry, manifest, pin, and profile bindings."""
+    return authorize_executable_rule(
+        entry,
+        rule_registry=rule_registry,
+        profile=profile,
+        expected_source_file_sha256=expected_source_file_sha256,
+        expected_split_manifest_sha256=expected_split_manifest_sha256,
+        expected_benign_manifest_sha256=expected_benign_manifest_sha256,
+        expected_specification_sha256=expected_specification_sha256,
+        resolved_objects=resolved_objects,
+    ).entry
 
 
 def verify_rule_registry(
@@ -2775,7 +3114,11 @@ def verify_rule_registry(
                     f"RuleRegistry entry {key!r} specification_marker_sha256 mismatch"
                 )
         else:
-            _verify_entry_executable_closure(entry, resolved_objects=resolved_objects)
+            _verify_entry_executable_closure(
+                entry,
+                rule_registry=registry,
+                resolved_objects=resolved_objects,
+            )
     return registry
 
 

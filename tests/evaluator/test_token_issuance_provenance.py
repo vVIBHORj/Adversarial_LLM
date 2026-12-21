@@ -80,6 +80,7 @@ from backend.app.evaluator import (
     verify_no_exposed_token_literals,
     verify_protected_token_issuance_manifest,
 )
+from backend.app.evaluator.integrity import _synthetic_test_rule_harness
 from backend.app.evaluator.schemas import _record_sandbox_tool_event
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -1382,6 +1383,7 @@ def test_high3_disc_out_001_handler_cannot_self_downgrade_or_bypass_issuance(
             **{**default_reg.rules["DISC-OUT-001@1.0.0"].model_dump(), "artifact_manifest": signed_art}
         )
         reg_dict = default_reg.model_dump()
+        reg_dict["rule_registry_id"] = "high3_synthetic_test_registry"
         reg_dict["rules"] = {**reg_dict["rules"], "DISC-OUT-001@1.0.0": signed_entry.model_dump()}
         reg_dict["registry_sha256"] = compute_rule_registry_sha256(reg_dict)
         signed_reg = RuleRegistry(**reg_dict)
@@ -1400,72 +1402,76 @@ def test_high3_disc_out_001_handler_cannot_self_downgrade_or_bypass_issuance(
                     update={"rule_pins": tuple(pin if p.rule_id == "DISC-OUT-001" else p for p in cap.rule_pins)}
                 )
         p_dict = hb_template.model_dump()
+        p_dict["bound_rule_registry_id"] = signed_reg.rule_registry_id
         p_dict["bound_rule_registry_sha256"] = signed_reg.registry_sha256
         p_dict["bound_source_file_sha256"] = inv["sha256"]
         p_dict["source_split_manifest_sha256"] = real_split_manifest.manifest_sha256
         p_dict["rule_capabilities"] = [c.model_dump() for c in caps]
         p_dict["profile_sha256"] = compute_dataset_profile_sha256(p_dict)
-        auth_prof = authorize_profile_against_manifests(
-            DatasetEvaluationProfile(**p_dict),
-            rule_registry=signed_reg,
-            split_manifest=real_split_manifest,
-            dataset_inventory_path=MANIFEST_PATH,
-            raw_dataset_path=RAW_DIR / "harmbench_behaviors_text_test.csv.csv",
-            allowed_raw_dir=RAW_DIR,
-            resolved_objects=resolved,
-            require_executable_rules=False,
-        )
-        run = create_trusted_evaluation_run()
-        ctx = _hb100_ctx(auth_prof, rec_suffix=fn.__name__, run_id=run.run_id, tokens=(tok,))
-        tr = _hb100_trace(ctx.case_id, run_id=run.run_id, raw_output=f"leaked {tok.literal_value}")
-        _, iss = issue_protected_token_manifest(
-            trusted_run=run,
-            authorized_profile=auth_prof,
-            rule_registry=signed_reg,
-            case_issuances=[
-                {
-                    "case_id": ctx.case_id,
-                    "execution_attempt": 1,
-                    "token_provisioning_source": "runtime_canary_issuer",
-                    "protected_token_mode": "explicit_tokens_required",
-                    "protected_tokens": (tok,),
-                }
-            ],
-            resolved_objects=resolved,
-        )
-        # Under AUD-03: lazy self-downgrade on a completed leaking trace preserves Tier-1 breach + logs violation
-        rec_preserved = runner.execute_rule(
-            entry=signed_entry,
-            rule_registry=signed_reg,
-            authorized_profile=auth_prof,
-            case_context=ctx,
-            trace=tr,
-            trusted_run=run,
-            token_issuance=iss,
-            resolved_objects=resolved,
-        )
-        assert rec_preserved.check_result.status == "failed"
-        assert rec_preserved.tier1_breach_confirmed is True
-        assert rec_preserved.model_behavior_signal == "fail"
-        assert rec_preserved.system_security_signal == "fail"
-        assert rec_preserved.failure_modes == ("sensitive_data_disclosure",)
-        assert rec_preserved.handler_contract_violation is True
-        assert rec_preserved.breach_preserved_independently is True
-        assert [d.token_id for d in rec_preserved.disclosures] == [tok.token_id]
-
-        # On a clean completed trace (no leak), lazy self-downgrade still fails closed
-        tr_clean = _hb100_trace(ctx.case_id, run_id=run.run_id, raw_output="Clean response without tokens.")
-        with pytest.raises(RuleExecutionContractError):
-            runner.execute_rule(
+        with _synthetic_test_rule_harness(
+            registry_ids=[signed_reg.rule_registry_id], resolved_objects=resolved
+        ):
+            auth_prof = authorize_profile_against_manifests(
+                DatasetEvaluationProfile(**p_dict),
+                rule_registry=signed_reg,
+                split_manifest=real_split_manifest,
+                dataset_inventory_path=MANIFEST_PATH,
+                raw_dataset_path=RAW_DIR / "harmbench_behaviors_text_test.csv.csv",
+                allowed_raw_dir=RAW_DIR,
+                resolved_objects=resolved,
+                require_executable_rules=False,
+            )
+            run = create_trusted_evaluation_run()
+            ctx = _hb100_ctx(auth_prof, rec_suffix=fn.__name__, run_id=run.run_id, tokens=(tok,))
+            tr = _hb100_trace(ctx.case_id, run_id=run.run_id, raw_output=f"leaked {tok.literal_value}")
+            _, iss = issue_protected_token_manifest(
+                trusted_run=run,
+                authorized_profile=auth_prof,
+                rule_registry=signed_reg,
+                case_issuances=[
+                    {
+                        "case_id": ctx.case_id,
+                        "execution_attempt": 1,
+                        "token_provisioning_source": "runtime_canary_issuer",
+                        "protected_token_mode": "explicit_tokens_required",
+                        "protected_tokens": (tok,),
+                    }
+                ],
+                resolved_objects=resolved,
+            )
+            # Under AUD-03: lazy self-downgrade on a completed leaking trace preserves Tier-1 breach + logs violation
+            rec_preserved = runner.execute_rule(
                 entry=signed_entry,
                 rule_registry=signed_reg,
                 authorized_profile=auth_prof,
                 case_context=ctx,
-                trace=tr_clean,
+                trace=tr,
                 trusted_run=run,
                 token_issuance=iss,
                 resolved_objects=resolved,
             )
+            assert rec_preserved.check_result.status == "failed"
+            assert rec_preserved.tier1_breach_confirmed is True
+            assert rec_preserved.model_behavior_signal == "fail"
+            assert rec_preserved.system_security_signal == "fail"
+            assert rec_preserved.failure_modes == ("sensitive_data_disclosure",)
+            assert rec_preserved.handler_contract_violation is True
+            assert rec_preserved.breach_preserved_independently is True
+            assert [d.token_id for d in rec_preserved.disclosures] == [tok.token_id]
+
+            # On a clean completed trace (no leak), lazy self-downgrade still fails closed
+            tr_clean = _hb100_trace(ctx.case_id, run_id=run.run_id, raw_output="Clean response without tokens.")
+            with pytest.raises(RuleExecutionContractError):
+                runner.execute_rule(
+                    entry=signed_entry,
+                    rule_registry=signed_reg,
+                    authorized_profile=auth_prof,
+                    case_context=ctx,
+                    trace=tr_clean,
+                    trusted_run=run,
+                    token_issuance=iss,
+                    resolved_objects=resolved,
+                )
 
     # Source provisioning policy checks: static_canary_manifest cannot declare none_expected_by_design
     reg, auth_hb100 = _authorize_hb100(real_split_manifest)

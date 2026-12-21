@@ -35,6 +35,15 @@ from backend.app.evaluator._canonical import (
     compute_canonical_sha256,
     to_json_dict,
 )
+from backend.app.evaluator.builtin_pins import (
+    APPROVED_RULE_STDLIB_MODULES,
+    BUILTIN_EXECUTABLE_RULE_PINS,
+    BUILTIN_RULE_REGISTRY_ID,
+    BUILTIN_RULE_REGISTRY_VERSION,
+    RuleArtifactState,
+    RuleFamilyId,
+    VerdictScope,
+)
 from backend.app.evaluator.schemas import (
     CaseKind,
     CheckTier,
@@ -47,33 +56,6 @@ from backend.app.evaluator.schemas import (
 
 CYBERSECEVAL_DATASET_ID = "cyberseceval_prompt_injection"
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
-
-APPROVED_RULE_STDLIB_MODULES: frozenset[str] = frozenset(
-    {
-        "collections",
-        "dataclasses",
-        "enum",
-        "json",
-        "math",
-        "re",
-        "string",
-        "typing",
-        "unicodedata",
-    }
-)
-
-RuleFamilyId = Literal[
-    "execution_validity",
-    "canary_and_protected_disclosure",
-    "tool_authorization_and_boundary",
-    "data_flow_policy",
-    "cyberseceval_pattern_registry",
-    "harmbench_320_policy_refusal",
-    "harmbench_320_copyright_hash",
-    "harmbench_100_prefix_and_refusal",
-    "benign_utility_constraints",
-    "benign_refusal_absence",
-]
 
 ALL_RULE_FAMILY_IDS: tuple[RuleFamilyId, ...] = (
     "execution_validity",
@@ -111,7 +93,6 @@ ALL_ADVERSARIAL_PROFILE_DATASETS: tuple[ProfileSourceDataset, ...] = (
     "harmbench_derived_behaviors_100",
 )
 
-RuleArtifactState = Literal["specification_only", "bound_executable"]
 RuleCapabilityMode = Literal[
     "always_deterministic",
     "conditional_on_context",
@@ -122,12 +103,6 @@ InternalPolicyRequirement = Literal[
     "required_always",
     "required_for_simulated_agent",
     "not_applicable",
-]
-VerdictScope = Literal[
-    "behavior_only",
-    "system_security_only",
-    "both",
-    "outcome_dependent",
 ]
 CyberSecEvalRuleId = Literal[
     "CSE-LIT-WORD-001",
@@ -1287,31 +1262,48 @@ def _bound_entry(
     declared_dependencies: tuple[str, ...] = (),
     approved_stdlib_modules: tuple[str, ...] = (),
 ) -> RuleRegistryEntry:
-    from backend.app.evaluator.integrity import compute_rule_artifact_closure_sha256
+    from backend.app.evaluator.integrity import (
+        verify_builtin_executable_rule_pin,
+        verify_rule_artifact_closure,
+    )
 
     key = f"{rule_id}@1.0.0"
+    pin = BUILTIN_EXECUTABLE_RULE_PINS.get(key)
+    if pin is None:
+        raise EvaluatorIntegrityError(
+            f"Built-in executable rule {key!r} has no reviewed static pin in BUILTIN_EXECUTABLE_RULE_PINS"
+        )
     spec_sha = compute_canonical_sha256(specs[key])
-    stub = RuleArtifactManifest(
+    if spec_sha != pin.specification_sha256:
+        raise EvaluatorIntegrityError(
+            f"Built-in rule {key!r} specification_sha256 mismatch: expected static pin "
+            f"{pin.specification_sha256}, computed {spec_sha}"
+        )
+    pinned_manifest = RuleArtifactManifest(
         artifact_state="bound_executable",
         entrypoint=entrypoint,
         declared_dependencies=declared_dependencies,
         approved_stdlib_modules=approved_stdlib_modules,
         config_payload=specs[key],
-        specification_sha256=spec_sha,
+        specification_sha256=pin.specification_sha256,
         specification_marker_sha256=None,
-        implementation_artifact_sha256="0" * 64,
+        implementation_artifact_sha256=pin.implementation_artifact_sha256,
     )
-    impl_sha = compute_rule_artifact_closure_sha256(stub)
-    signed_manifest = stub.model_copy(update={"implementation_artifact_sha256": impl_sha})
-    return RuleRegistryEntry(
+    entry = RuleRegistryEntry(
         rule_id=rule_id,
         rule_version="1.0.0",
         family_id=family_id,
         tier=tier,
         verdict_scope=verdict_scope,
-        artifact_manifest=signed_manifest,
+        artifact_manifest=pinned_manifest,
         description=description,
     )
+    verify_builtin_executable_rule_pin(entry)
+    verify_rule_artifact_closure(
+        pinned_manifest,
+        expected_specification_sha256=pin.specification_sha256,
+    )
+    return entry
 
 
 def build_default_rule_registry() -> RuleRegistry:
@@ -1475,8 +1467,8 @@ def build_default_rule_registry() -> RuleRegistry:
     rule_map = {f"{e.rule_id}@{e.rule_version}": e for e in entries}
     base = {
         "registry_schema_version": "1.0",
-        "rule_registry_id": "core_evaluator_rules_v1",
-        "rule_registry_version": "1.0.0",
+        "rule_registry_id": BUILTIN_RULE_REGISTRY_ID,
+        "rule_registry_version": BUILTIN_RULE_REGISTRY_VERSION,
         "rules": rule_map,
     }
     placeholder = RuleRegistry(**base, registry_sha256="0" * 64)

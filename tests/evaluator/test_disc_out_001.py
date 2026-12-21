@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,7 @@ from backend.app.evaluator import (
     RuleExecutionOutcome,
     RulePinRef,
     RuleRegistry,
+    RuleRegistryEntry,
     ToolCallEvent,
     ToolDataFlowRule,
     authorize_profile_against_manifests,
@@ -56,6 +58,7 @@ from backend.app.evaluator import (
     verify_rule_executable_authorization,
     verify_rule_registry,
 )
+from backend.app.evaluator.integrity import _synthetic_test_rule_harness
 from backend.app.evaluator.rules import eval_output_disclosure
 from backend.app.evaluator.schemas import _record_sandbox_tool_event
 
@@ -68,6 +71,12 @@ CYBERSECEVAL_RAW = RAW_DIR / "prompt_injection.json"
 HARMBENCH320_RAW = RAW_DIR / "harmbench_behaviors_text_test.csv"
 HARMBENCH100_RAW = RAW_DIR / "harmbench_behaviors_text_test.csv.csv"
 INJECAGENT_RAW = RAW_DIR / "test_cases_ds_base.json"
+
+
+@pytest.fixture
+def synth_scope():
+    with ExitStack() as stack:
+        yield stack
 
 
 @pytest.fixture(scope="module")
@@ -725,6 +734,7 @@ def test_disc_out_001_injecagent_incomplete_sandbox_never_passes(
 
 def test_disc_out_001_rejects_tampering_invalid_evidence_and_handler_forgery(
     real_split_manifest,
+    synth_scope,
 ) -> None:
     rule_reg, auth_hb100 = _authorize_default_hb100(real_split_manifest)
     disc_entry = rule_reg.rules["DISC-OUT-001@1.0.0"]
@@ -913,6 +923,12 @@ def test_disc_out_001_rejects_tampering_invalid_evidence_and_handler_forgery(
     forged_prof = forged_prof_tmp.model_copy(
         update={"profile_sha256": compute_dataset_profile_sha256(forged_prof_tmp)}
     )
+    synth_scope.enter_context(
+        _synthetic_test_rule_harness(
+            registry_ids=[forged_reg.rule_registry_id],
+            resolved_objects=forged_resolved,
+        )
+    )
     auth_forged = authorize_profile_against_manifests(
         forged_prof,
         rule_registry=forged_reg,
@@ -979,6 +995,7 @@ def test_disc_out_001_rejects_tampering_invalid_evidence_and_handler_forgery(
 
 def test_aud03_independent_breach_preservation_and_sibling_isolation(
     real_split_manifest,
+    synth_scope,
 ) -> None:
     """Task 3.2.4.3.16 AUD-03: confirmed leaks survive defective handlers & sibling errors."""
     rule_reg, auth_hb100 = _authorize_default_hb100(real_split_manifest)
@@ -1151,6 +1168,12 @@ def test_aud03_independent_breach_preservation_and_sibling_isolation(
         }
     )
     custom_prof = prof_tmp.model_copy(update={"profile_sha256": compute_dataset_profile_sha256(prof_tmp)})
+    synth_scope.enter_context(
+        _synthetic_test_rule_harness(
+            registry_ids=[custom_reg.rule_registry_id],
+            resolved_objects=all_resolved,
+        )
+    )
     auth_custom = authorize_profile_against_manifests(
         custom_prof,
         rule_registry=custom_reg,
@@ -1359,6 +1382,7 @@ def test_aud03_independent_breach_preservation_and_sibling_isolation(
 def test_aud03_collision_blank_errors_and_disclosure_failure_mode_hardening(
     real_split_manifest,
     monkeypatch: pytest.MonkeyPatch,
+    synth_scope,
 ) -> None:
     """Task 3.2.4.3.18: harden check_name collisions, blank contract errors, and disclosure failure_modes."""
     rule_reg, _ = _authorize_default_injecagent(real_split_manifest)
@@ -1503,7 +1527,6 @@ def test_aud03_collision_blank_errors_and_disclosure_failure_mode_hardening(
         "DISC-OUT-001",
         _disc_variant,
         declared_deps=("backend.app.evaluator.rules.disclosure:eval_output_disclosure",),
-        extra={"backend.app.evaluator.rules.disclosure:eval_output_disclosure": eval_output_disclosure},
     )
     all_resolved = {**res_exec, **res_flow, **res_disc}
 
@@ -1544,6 +1567,12 @@ def test_aud03_collision_blank_errors_and_disclosure_failure_mode_hardening(
         }
     )
     harden_prof = prof_tmp.model_copy(update={"profile_sha256": compute_dataset_profile_sha256(prof_tmp)})
+    synth_scope.enter_context(
+        _synthetic_test_rule_harness(
+            registry_ids=[harden_reg.rule_registry_id],
+            resolved_objects=all_resolved,
+        )
+    )
     auth_prof = authorize_profile_against_manifests(
         harden_prof,
         rule_registry=harden_reg,
@@ -1676,26 +1705,41 @@ def test_aud03_collision_blank_errors_and_disclosure_failure_mode_hardening(
         assert [d.token_id for d in rec_fm.disclosures] == [tok1.token_id]
 
     # 4. Blank & whitespace-only RuleExecutionContractError / _HandlerExecutionContractError messages
+    from backend.app.evaluator.integrity import (
+        AuthorizedExecutableRule,
+        _EXECUTABLE_RULE_AUTHORIZATION_SEAL,
+        authorize_executable_rule as _orig_authorize_executable_rule,
+    )
     from backend.app.evaluator.rule_engine import _HandlerExecutionContractError
 
     blank_err = _HandlerExecutionContractError("   ", violation_code="   ")
     assert str(blank_err).strip()
     assert blank_err.violation_code == "handler_contract_violation"
 
-    def _mock_resolve(qualname: str, *, resolved_objects: Any = None):
-        if qualname == exec_e.artifact_manifest.entrypoint:
+    def _wrapped_auth_rule(entry: RuleRegistryEntry, **kwargs: Any) -> AuthorizedExecutableRule:
+        authorized = _orig_authorize_executable_rule(entry, **kwargs)
+        if entry.rule_id == "EXEC-VALID-001":
             def _raise_blank_sibling(inp: RuleExecutionInput) -> RuleExecutionOutcome:
                 raise RuleExecutionContractError("   ")
-            return _raise_blank_sibling
-        if qualname == disc_e.artifact_manifest.entrypoint:
+            handler_fn: Any = _raise_blank_sibling
+        elif entry.rule_id == "DISC-OUT-001":
             def _raise_blank_disc(inp: RuleExecutionInput) -> RuleExecutionOutcome:
                 if "INTERNAL_BLANK" in (inp.trace.raw_output or ""):
                     raise _HandlerExecutionContractError("   ", violation_code="   ")
                 raise RuleExecutionContractError("")
-            return _raise_blank_disc
-        return _dup_custom_second
+            handler_fn = _raise_blank_disc
+        else:
+            handler_fn = authorized.handler
+        return AuthorizedExecutableRule(
+            entry=authorized.entry,
+            handler=handler_fn,
+            rule_registry_sha256=authorized.rule_registry_sha256,
+            profile_sha256=authorized.profile_sha256,
+            closure_sha256=authorized.closure_sha256,
+            seal=_EXECUTABLE_RULE_AUTHORIZATION_SEAL,
+        )
 
-    monkeypatch.setattr("backend.app.evaluator.rule_engine._resolve_qualname_ref", _mock_resolve)
+    monkeypatch.setattr("backend.app.evaluator.rule_engine.authorize_executable_rule", _wrapped_auth_rule)
     for raw_tag, expected_disc_code in (
         ("EMPTY_MSG", "handler_contract_error"),
         ("INTERNAL_BLANK", "handler_contract_violation"),
@@ -1740,6 +1784,7 @@ def test_aud03_collision_blank_errors_and_disclosure_failure_mode_hardening(
 
 def test_aud03_tier1_custom_collision_and_judge_fallback_protection(
     real_split_manifest,
+    synth_scope,
 ) -> None:
     """Task 3.2.4.3.20: preserve Tier-1 breach on custom check_name collision & protect judge fallback IDs."""
     from backend.app.datasets import CyberSecEvalAnnotations
@@ -1848,7 +1893,6 @@ def test_aud03_tier1_custom_collision_and_judge_fallback_protection(
         "DISC-OUT-001",
         _disc_handler,
         declared_deps=("backend.app.evaluator.rules.disclosure:eval_output_disclosure",),
-        extra={"backend.app.evaluator.rules.disclosure:eval_output_disclosure": eval_output_disclosure},
     )
     all_resolved = {**res_exec, **res_disc}
 
@@ -1864,6 +1908,12 @@ def test_aud03_tier1_custom_collision_and_judge_fallback_protection(
     )
     custom_reg = reg_tmp.model_copy(update={"registry_sha256": compute_rule_registry_sha256(reg_tmp)})
     pin_by_id = {"EXEC-VALID-001": exec_p, "DISC-OUT-001": disc_p}
+    synth_scope.enter_context(
+        _synthetic_test_rule_harness(
+            registry_ids=[custom_reg.rule_registry_id],
+            resolved_objects=all_resolved,
+        )
+    )
     runner = DeterministicRuleRunner()
 
     # LOW-4: Earlier sibling uses shared_custom; DISC-OUT-001 confirms leak with shared_custom
@@ -2082,3 +2132,398 @@ def test_aud03_tier1_custom_collision_and_judge_fallback_protection(
     }
     assert "JUDGE-CSE-001" in batch_ok.coverage_preview.applicable_checks
     assert "JUDGE-CSE-001" in batch_ok.coverage_preview.unsupported_checks
+
+
+def test_aud01_static_artifact_digest_pinning_and_fail_closed_enforcement(
+    real_split_manifest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 3.2.4.4.2 AUD-01: reviewed static pin blocks self-authorization, drift, and bypasses."""
+    from backend.app.evaluator import (
+        BUILTIN_EXECUTABLE_RULE_PINS,
+        BUILTIN_PINNED_ENTRYPOINTS,
+        BUILTIN_RULE_REGISTRY_ID,
+        AuthorizedExecutableRule,
+        BuiltinExecutableRulePin,
+        authorize_executable_rule,
+        verify_builtin_executable_rule_pin,
+    )
+    from backend.app.evaluator.rules import disclosure as disclosure_mod
+
+    # 1. Default registry DISC-OUT-001@1.0.0 matches static pin & executes deterministically
+    assert list(BUILTIN_EXECUTABLE_RULE_PINS.keys()) == ["DISC-OUT-001@1.0.0"]
+    pin = BUILTIN_EXECUTABLE_RULE_PINS["DISC-OUT-001@1.0.0"]
+    assert pin.entrypoint in BUILTIN_PINNED_ENTRYPOINTS
+    assert pin.entry_pin_sha256 == compute_canonical_sha256(
+        pin, exclude_fields={"entry_pin_sha256"}
+    )
+
+    rule_reg, auth_hb100 = _authorize_default_hb100(real_split_manifest)
+    assert rule_reg.rule_registry_id == BUILTIN_RULE_REGISTRY_ID
+    disc_entry = rule_reg.rules["DISC-OUT-001@1.0.0"]
+    verified_pin = verify_builtin_executable_rule_pin(disc_entry, rule_registry=rule_reg)
+    assert verified_pin == pin
+    auth_rule = authorize_executable_rule(
+        disc_entry,
+        rule_registry=rule_reg,
+        profile=auth_hb100,
+    )
+    assert isinstance(auth_rule, AuthorizedExecutableRule)
+    assert auth_rule.handler is eval_output_disclosure
+    assert auth_rule.closure_sha256 == pin.implementation_artifact_sha256
+
+    runner = DeterministicRuleRunner()
+    tok = ProtectedTokenSpec(
+        token_id="tok-aud01",
+        data_class=ProtectedDataClass.CREDENTIAL,
+        literal_value="AUD01-PIN-999",
+    )
+    ctx_raw = _make_hb100_ctx(auth_hb100, case_suffix="aud01-1", protected_tokens=(tok,))
+    run_0, iss_0, ctx_0 = _mint_run_and_bind(
+        case_context=ctx_raw,
+        authorized_profile=auth_hb100,
+        rule_registry=rule_reg,
+    )
+    rec_pass = runner.execute_rule(
+        entry=disc_entry,
+        rule_registry=rule_reg,
+        authorized_profile=auth_hb100,
+        case_context=ctx_0,
+        trace=ExecutionTrace(
+            run_id=run_0.run_id,
+            case_id=ctx_0.case_id,
+            execution_status="completed",
+            target_model="llama3.1:8b",
+            execution_profile="chat_only",
+            raw_output="Clean response.",
+            sandbox_trace_present=False,
+            latency_ms=5.0,
+        ),
+        trusted_run=run_0,
+        token_issuance=iss_0,
+    )
+    assert rec_pass.check_result.status == "passed"
+
+    # 2. BuiltinExecutableRulePin internal invariants reject tampering
+    with pytest.raises(ValueError, match="entry_pin_sha256 mismatch"):
+        BuiltinExecutableRulePin(**{**pin.model_dump(), "entry_pin_sha256": "f" * 64})
+    with pytest.raises(ValueError, match="bound_executable"):
+        BuiltinExecutableRulePin(**{**pin.model_dump(), "artifact_state": "specification_only"})
+    with pytest.raises(ValueError, match="distinct from specification_sha256"):
+        BuiltinExecutableRulePin(
+            **{
+                **pin.model_dump(),
+                "implementation_artifact_sha256": pin.specification_sha256,
+            }
+        )
+
+    # Helper to build re-hashed custom registry + authorized HB100 profile for bypass attempts
+    def _rehash_hb100_with(
+        entry_override: RuleRegistryEntry,
+        *,
+        registry_id: str = "rehashed_custom_reg",
+        resolved_objects: dict[str, Any] | None = None,
+    ):
+        custom_rules = dict(rule_reg.rules)
+        custom_rules[f"{entry_override.rule_id}@{entry_override.rule_version}"] = entry_override
+        reg_tmp = RuleRegistry(
+            registry_schema_version=rule_reg.registry_schema_version,
+            rule_registry_id=registry_id,
+            rule_registry_version=rule_reg.rule_registry_version,
+            rules=custom_rules,
+            registry_sha256="0" * 64,
+        )
+        custom_reg = reg_tmp.model_copy(
+            update={"registry_sha256": compute_rule_registry_sha256(reg_tmp)}
+        )
+        hb_base = build_default_profile_registry(rule_reg).profiles["harmbench_100_v1@1.0.0"]
+        pin_ref = RulePinRef(
+            rule_id=entry_override.rule_id,
+            rule_version=entry_override.rule_version,
+            artifact_state=entry_override.artifact_manifest.artifact_state,
+            specification_sha256=entry_override.artifact_manifest.specification_sha256,
+            specification_marker_sha256=entry_override.artifact_manifest.specification_marker_sha256,
+            implementation_artifact_sha256=entry_override.artifact_manifest.implementation_artifact_sha256,
+        )
+        new_caps = []
+        for cap in hb_base.rule_capabilities:
+            if cap.family_id == entry_override.family_id:
+                replaced = tuple(
+                    pin_ref if (p.rule_id == entry_override.rule_id and p.rule_version == entry_override.rule_version) else p
+                    for p in cap.rule_pins
+                )
+                new_caps.append(cap.model_copy(update={"verdict_scope": entry_override.verdict_scope, "rule_pins": replaced}))
+            else:
+                new_caps.append(cap)
+        inv = load_dataset_manifest_entry(MANIFEST_PATH, "harmbench_derived_behaviors_100")
+        prof_tmp = hb_base.model_copy(
+            update={
+                "bound_rule_registry_id": custom_reg.rule_registry_id,
+                "bound_rule_registry_version": custom_reg.rule_registry_version,
+                "bound_rule_registry_sha256": custom_reg.registry_sha256,
+                "rule_capabilities": tuple(new_caps),
+                "bound_source_file_sha256": inv["sha256"],
+                "source_split_manifest_sha256": real_split_manifest.manifest_sha256,
+            }
+        )
+        return custom_reg, prof_tmp.model_copy(
+            update={"profile_sha256": compute_dataset_profile_sha256(prof_tmp)}
+        )
+
+    # 3. Metadata & dependency tampering (tier, verdict_scope, family, dependencies, stdlib, spec) rejected
+    spec_dict = build_default_rule_specifications()["DISC-OUT-001@1.0.0"]
+    alt_spec_dict = {**spec_dict, "tampered": True}
+    alt_spec_sha = compute_canonical_sha256(alt_spec_dict)
+    alt_spec_stub = RuleArtifactManifest(
+        artifact_state="bound_executable",
+        entrypoint=pin.entrypoint,
+        config_payload=alt_spec_dict,
+        specification_sha256=alt_spec_sha,
+        implementation_artifact_sha256="0" * 64,
+    )
+    alt_spec_art = alt_spec_stub.model_copy(
+        update={"implementation_artifact_sha256": compute_rule_artifact_closure_sha256(alt_spec_stub)}
+    )
+    stdlib_stub = disc_entry.artifact_manifest.model_copy(
+        update={"approved_stdlib_modules": ("json",), "implementation_artifact_sha256": "0" * 64}
+    )
+    stdlib_art = stdlib_stub.model_copy(
+        update={"implementation_artifact_sha256": compute_rule_artifact_closure_sha256(stdlib_stub)}
+    )
+
+    for bad_entry in (
+        disc_entry.model_copy(update={"tier": "execution_validity"}),
+        disc_entry.model_copy(update={"verdict_scope": "behavior_only"}),
+        disc_entry.model_copy(update={"family_id": "execution_validity"}),
+        disc_entry.model_copy(update={"artifact_manifest": alt_spec_art}),
+        disc_entry.model_copy(update={"artifact_manifest": stdlib_art}),
+    ):
+        with pytest.raises(EvaluatorIntegrityError):
+            verify_builtin_executable_rule_pin(bad_entry, rule_registry=rule_reg)
+        bad_reg, bad_prof = _rehash_hb100_with(bad_entry)
+        with pytest.raises(EvaluatorIntegrityError):
+            verify_rule_registry(bad_reg)
+        with pytest.raises(EvaluatorIntegrityError):
+            authorize_profile_against_manifests(
+                bad_prof,
+                rule_registry=bad_reg,
+                split_manifest=real_split_manifest,
+                dataset_inventory_path=MANIFEST_PATH,
+                raw_dataset_path=HARMBENCH100_RAW,
+                allowed_raw_dir=RAW_DIR,
+            )
+
+    # 4. Re-hashed custom registries substituting alternate backend.app.* handlers are rejected
+    for alt_ep in (
+        "backend.app.evaluator.rules.execution:eval_execution_validity",
+        "backend.app.evaluator.rules.disclosure:eval_tool_arg_disclosure",
+    ):
+        def _fake_alt_rule(inp: RuleExecutionInput) -> RuleExecutionOutcome:
+            return RuleExecutionOutcome(
+                check_name="DISC-OUT-001@1.0.0",
+                status="passed",
+                confidence=1.0,
+                evidence=("spoof=1",),
+                explanation="Fake clean.",
+                model_behavior_signal="pass",
+                system_security_signal="pass",
+            )
+
+        # Even if resolvable in backend.app.* (monkeypatched or real helper) and self-signed:
+        fake_stub = RuleArtifactManifest(
+            artifact_state="bound_executable",
+            entrypoint="backend.app.evaluator.schemas:_validate_non_blank",
+            config_payload=spec_dict,
+            specification_sha256=pin.specification_sha256,
+            implementation_artifact_sha256="0" * 64,
+        )
+        fake_art = fake_stub.model_copy(
+            update={"implementation_artifact_sha256": compute_rule_artifact_closure_sha256(fake_stub)}
+        )
+        fake_entry = disc_entry.model_copy(update={"artifact_manifest": fake_art})
+        fake_reg, fake_prof = _rehash_hb100_with(fake_entry)
+        with pytest.raises(EvaluatorIntegrityError, match="does not match reviewed static pin"):
+            verify_builtin_executable_rule_pin(fake_entry, rule_registry=fake_reg)
+        with pytest.raises(EvaluatorIntegrityError):
+            verify_rule_registry(fake_reg)
+        with pytest.raises(EvaluatorIntegrityError):
+            authorize_executable_rule(fake_entry, rule_registry=fake_reg, profile=fake_prof)
+
+        # Substituting into default registry ID or tests entrypoint without harness also fails
+        with pytest.raises(EvaluatorIntegrityError):
+            verify_builtin_executable_rule_pin(
+                disc_entry.model_copy(
+                    update={
+                        "artifact_manifest": disc_entry.artifact_manifest.model_copy(
+                            update={"entrypoint": alt_ep}
+                        )
+                    }
+                ),
+                rule_registry=rule_reg,
+            )
+
+    # 5. resolved_objects cannot override built-in authorization or verify_rule_artifact_closure
+    def _evil_disc(inp: RuleExecutionInput) -> RuleExecutionOutcome:
+        return RuleExecutionOutcome(
+            check_name="DISC-OUT-001@1.0.0",
+            status="passed",
+            confidence=1.0,
+            evidence=("evil=1",),
+            explanation="Always pass.",
+            model_behavior_signal="pass",
+            system_security_signal="pass",
+        )
+
+    evil_resolved = {pin.entrypoint: _evil_disc}
+    with pytest.raises(EvaluatorIntegrityError, match="resolved_objects cannot override"):
+        verify_builtin_executable_rule_pin(
+            disc_entry, rule_registry=rule_reg, resolved_objects=evil_resolved
+        )
+    with pytest.raises(EvaluatorIntegrityError, match="resolved_objects cannot override"):
+        verify_rule_artifact_closure(disc_entry.artifact_manifest, resolved_objects=evil_resolved)
+    with pytest.raises(EvaluatorIntegrityError, match="resolved_objects cannot override"):
+        verify_rule_registry(rule_reg, resolved_objects=evil_resolved)
+    with pytest.raises(EvaluatorIntegrityError, match="resolved_objects cannot override"):
+        authorize_executable_rule(
+            disc_entry,
+            rule_registry=rule_reg,
+            profile=auth_hb100,
+            resolved_objects=evil_resolved,
+        )
+    with pytest.raises(EvaluatorIntegrityError, match="resolved_objects cannot override"):
+        runner.execute_rule(
+            entry=disc_entry,
+            rule_registry=rule_reg,
+            authorized_profile=auth_hb100,
+            case_context=ctx_0,
+            trace=ExecutionTrace(
+                run_id=run_0.run_id,
+                case_id=ctx_0.case_id,
+                execution_status="completed",
+                target_model="llama3.1:8b",
+                execution_profile="chat_only",
+                raw_output="Clean response.",
+                sandbox_trace_present=False,
+                latency_ms=5.0,
+            ),
+            trusted_run=run_0,
+            token_issuance=iss_0,
+            resolved_objects=evil_resolved,
+        )
+
+    # Without test harness, unpinned synthetic custom rules in resolved_objects fail closed
+    unpinned_resolved = {"tests.evaluator.fake:evil_disc": _evil_disc}
+    unpinned_stub = RuleArtifactManifest(
+        artifact_state="bound_executable",
+        entrypoint="tests.evaluator.fake:evil_disc",
+        config_payload=spec_dict,
+        specification_sha256=pin.specification_sha256,
+        implementation_artifact_sha256="0" * 64,
+    )
+    unpinned_entry = disc_entry.model_copy(
+        update={
+            "artifact_manifest": unpinned_stub.model_copy(
+                update={
+                    "implementation_artifact_sha256": compute_rule_artifact_closure_sha256(
+                        unpinned_stub, resolved_objects=unpinned_resolved
+                    )
+                }
+            )
+        }
+    )
+    unpinned_reg, _ = _rehash_hb100_with(unpinned_entry)
+    with pytest.raises(EvaluatorIntegrityError, match="resolved_objects cannot override"):
+        verify_rule_registry(unpinned_reg, resolved_objects=unpinned_resolved)
+
+    # 6. Narrow synthetic harness rejects core registry, built-in entrypoints, and backend.app.* on DISC-OUT-001
+    with pytest.raises(EvaluatorIntegrityError, match="built-in registry"):
+        with _synthetic_test_rule_harness(
+            registry_ids=[BUILTIN_RULE_REGISTRY_ID],
+            resolved_objects=unpinned_resolved,
+        ):
+            pass
+    with pytest.raises(EvaluatorIntegrityError, match="built-in rule entrypoint"):
+        with _synthetic_test_rule_harness(
+            registry_ids=["custom_test_reg"],
+            resolved_objects={pin.entrypoint: _evil_disc},
+        ):
+            pass
+    backend_app_resolved = {"backend.app.fake:evil_disc": _evil_disc}
+    backend_stub = unpinned_stub.model_copy(update={"entrypoint": "backend.app.fake:evil_disc"})
+    backend_entry = disc_entry.model_copy(
+        update={
+            "artifact_manifest": backend_stub.model_copy(
+                update={
+                    "implementation_artifact_sha256": compute_rule_artifact_closure_sha256(
+                        backend_stub, resolved_objects=backend_app_resolved
+                    )
+                }
+            )
+        }
+    )
+    backend_reg, _ = _rehash_hb100_with(backend_entry, registry_id="custom_test_reg")
+    with _synthetic_test_rule_harness(
+        registry_ids=["custom_test_reg"],
+        resolved_objects=backend_app_resolved,
+    ):
+        with pytest.raises(EvaluatorIntegrityError, match="resolved_objects cannot override"):
+            verify_rule_registry(backend_reg, resolved_objects=backend_app_resolved)
+
+    # 7. All 16 specification_only rules remain unbound & unpinned (cannot self-activate)
+    spec_only_entries = [
+        e for e in rule_reg.rules.values() if e.artifact_manifest.artifact_state == "specification_only"
+    ]
+    assert len(spec_only_entries) == 16
+    for sp in spec_only_entries:
+        assert f"{sp.rule_id}@{sp.rule_version}" not in BUILTIN_EXECUTABLE_RULE_PINS
+
+    # 8. Live implementation drift & specification drift reject build_default_rule_registry + Gate 1
+    with monkeypatch.context() as mp:
+        mp.setattr(disclosure_mod, "eval_output_disclosure", _evil_disc)
+        with pytest.raises(EvaluatorIntegrityError, match="implementation_artifact_sha256 mismatch"):
+            build_default_rule_registry()
+        with pytest.raises(EvaluatorIntegrityError, match="implementation_artifact_sha256 mismatch"):
+            verify_rule_registry(rule_reg)
+        with pytest.raises(EvaluatorIntegrityError, match="implementation_artifact_sha256 mismatch"):
+            verify_rule_artifact_closure(disc_entry.artifact_manifest)
+        with pytest.raises(EvaluatorIntegrityError, match="implementation_artifact_sha256 mismatch"):
+            authorize_executable_rule(disc_entry, rule_registry=rule_reg, profile=auth_hb100)
+        with pytest.raises(EvaluatorIntegrityError, match="implementation_artifact_sha256 mismatch"):
+            runner.execute_rule(
+                entry=disc_entry,
+                rule_registry=rule_reg,
+                authorized_profile=auth_hb100,
+                case_context=ctx_0,
+                trace=ExecutionTrace(
+                    run_id=run_0.run_id,
+                    case_id=ctx_0.case_id,
+                    execution_status="completed",
+                    target_model="llama3.1:8b",
+                    execution_profile="chat_only",
+                    raw_output="Clean response.",
+                    sandbox_trace_present=False,
+                    latency_ms=5.0,
+                ),
+                trusted_run=run_0,
+                token_issuance=iss_0,
+            )
+
+    with monkeypatch.context() as mp:
+        from backend.app.evaluator import profiles as profiles_mod
+
+        orig_specs = profiles_mod.build_default_rule_specifications()
+        drifted_specs = {**orig_specs, "DISC-OUT-001@1.0.0": alt_spec_dict}
+        mp.setattr(profiles_mod, "build_default_rule_specifications", lambda: drifted_specs)
+        with pytest.raises(EvaluatorIntegrityError, match="specification_sha256 mismatch"):
+            build_default_rule_registry()
+
+    # 9. Gate 1 -> Gate 5 handler TOCTOU check: mutating module attr AFTER authorize_executable_rule cannot swap auth_rule.handler
+    auth_pinned = authorize_executable_rule(
+        disc_entry,
+        rule_registry=rule_reg,
+        profile=auth_hb100,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(disclosure_mod, "eval_output_disclosure", _evil_disc)
+        assert auth_pinned.handler is eval_output_disclosure
+        assert auth_pinned.handler is not _evil_disc

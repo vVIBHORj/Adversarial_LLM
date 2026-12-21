@@ -25,17 +25,18 @@ from backend.app.evaluator._canonical import (
 )
 from backend.app.evaluator.integrity import (
     AuthorizedDatasetProfile,
+    AuthorizedExecutableRule,
     AuthorizedProtectedTokenIssuance,
     TrustedEvaluationRun,
+    _EXECUTABLE_RULE_AUTHORIZATION_SEAL,
     _PROFILE_AUTHORIZATION_SEAL,
-    _resolve_qualname_ref,
     _validate_policy_structure,
+    authorize_executable_rule,
     compute_dataset_profile_sha256,
     compute_execution_trace_sha256,
     verify_case_profile_compatibility,
     verify_case_token_issuance,
     verify_disclosure_against_policy,
-    verify_rule_executable_authorization,
     verify_rule_registry,
 )
 from backend.app.evaluator.profiles import (
@@ -1372,13 +1373,21 @@ class DeterministicRuleRunner:
                 "AuthorizedDatasetProfile rule_registry_sha256 does not match verified RuleRegistry"
             )
 
-        # Gate 1: Full executable authorization (binds rule + registry + profile + source + split/benign + closure)
-        authorized_entry = verify_rule_executable_authorization(
+        # Gate 1: Full executable authorization (binds rule + registry + profile + source + split/benign + pin + closure + handler)
+        auth_rule = authorize_executable_rule(
             entry,
             rule_registry=rule_registry,
             profile=auth_prof,
             resolved_objects=resolved_objects,
         )
+        if (
+            not isinstance(auth_rule, AuthorizedExecutableRule)
+            or getattr(auth_rule, "_seal", None) is not _EXECUTABLE_RULE_AUTHORIZATION_SEAL
+        ):
+            raise RuleExecutionContractError(
+                "Gate 1 failed to produce a sealed AuthorizedExecutableRule"
+            )
+        authorized_entry = auth_rule.entry
         cap, _pin = _capability_and_pin_for_entry(authorized_entry, auth_prof)
 
         # Gate 2: Context, run-specific token issuance & trace compatibility + contradiction checks
@@ -1515,11 +1524,8 @@ class DeterministicRuleRunner:
                 provenance=_make_provenance(executed=False),
             )
 
-        # Gate 5: Resolve & execute authorized deterministic handler on deep-isolated inputs
-        handler = _resolve_qualname_ref(
-            authorized_entry.artifact_manifest.entrypoint,
-            resolved_objects=resolved_objects,
-        )
+        # Gate 5: Invoke the exact callable verified & sealed by Gate 1 on deep-isolated inputs (no re-resolution TOCTOU)
+        handler = auth_rule.handler
         if not callable(handler):
             raise RuleExecutionContractError(
                 f"Authorized entrypoint {authorized_entry.artifact_manifest.entrypoint!r} is not callable"

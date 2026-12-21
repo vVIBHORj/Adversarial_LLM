@@ -78,6 +78,7 @@ from backend.app.evaluator import (
     verify_rule_executable_authorization,
     verify_rule_registry,
 )
+from backend.app.evaluator.integrity import _synthetic_test_rule_harness
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MANIFEST_PATH = REPO_ROOT / "data" / "manifests" / "dataset_inventory.json"
@@ -1497,34 +1498,37 @@ def test_mandatory_dataset_and_split_bindings_prevent_bypass_across_all_entry_po
         update={"profile_sha256": compute_dataset_profile_sha256(unbound_exec_prof)}
     )
 
-    # Unbound profile fails executable authorization even when rule closure is valid!
-    with pytest.raises(EvaluatorIntegrityError, match="requires explicit"):
-        verify_rule_executable_authorization(
-            exec_entry,
-            rule_registry=exec_reg,
-            profile=unbound_exec_prof,
-            resolved_objects=exec_resolved,
-        )
-    # Wrong source SHA-256 fails executable authorization
-    with pytest.raises(EvaluatorIntegrityError, match="bound_source_file_sha256 mismatch"):
-        verify_rule_executable_authorization(
+    with _synthetic_test_rule_harness(
+        registry_ids=[exec_reg.rule_registry_id], resolved_objects=exec_resolved
+    ):
+        # Unbound profile fails executable authorization even when rule closure is valid!
+        with pytest.raises(EvaluatorIntegrityError, match="requires explicit"):
+            verify_rule_executable_authorization(
+                exec_entry,
+                rule_registry=exec_reg,
+                profile=unbound_exec_prof,
+                resolved_objects=exec_resolved,
+            )
+        # Wrong source SHA-256 fails executable authorization
+        with pytest.raises(EvaluatorIntegrityError, match="bound_source_file_sha256 mismatch"):
+            verify_rule_executable_authorization(
+                exec_entry,
+                rule_registry=exec_reg,
+                profile=bound_exec_prof,
+                expected_source_file_sha256="a" * 64,
+                expected_split_manifest_sha256=split_validated.manifest_sha256,
+                resolved_objects=exec_resolved,
+            )
+        # Full matching bindings authorize cleanly
+        authorized_entry = verify_rule_executable_authorization(
             exec_entry,
             rule_registry=exec_reg,
             profile=bound_exec_prof,
-            expected_source_file_sha256="a" * 64,
+            expected_source_file_sha256=real_cse_sha,
             expected_split_manifest_sha256=split_validated.manifest_sha256,
             resolved_objects=exec_resolved,
         )
-    # Full matching bindings authorize cleanly
-    authorized_entry = verify_rule_executable_authorization(
-        exec_entry,
-        rule_registry=exec_reg,
-        profile=bound_exec_prof,
-        expected_source_file_sha256=real_cse_sha,
-        expected_split_manifest_sha256=split_validated.manifest_sha256,
-        resolved_objects=exec_resolved,
-    )
-    assert authorized_entry.rule_id == "EXEC-VALID-001"
+        assert authorized_entry.rule_id == "EXEC-VALID-001"
 
 
 def test_separated_manifest_identities_forbid_benign_and_source_substitution(

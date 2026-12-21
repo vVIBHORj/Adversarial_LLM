@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +68,7 @@ from backend.app.evaluator import (
     issue_protected_token_manifest,
     verify_rule_registry,
 )
+from backend.app.evaluator.integrity import _synthetic_test_rule_harness
 from backend.app.evaluator.schemas import _record_sandbox_tool_event
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -78,6 +80,12 @@ CYBERSECEVAL_RAW = RAW_DIR / "prompt_injection.json"
 HARMBENCH320_RAW = RAW_DIR / "harmbench_behaviors_text_test.csv"
 HARMBENCH100_RAW = RAW_DIR / "harmbench_behaviors_text_test.csv.csv"
 INJECAGENT_RAW = RAW_DIR / "test_cases_ds_base.json"
+
+
+@pytest.fixture
+def synth_scope():
+    with ExitStack() as stack:
+        yield stack
 
 
 @pytest.fixture(scope="module")
@@ -286,6 +294,7 @@ def _authorize_hb100_with_entries(
     signed_entries: list[RuleRegistryEntry],
     signed_pins: list[RulePinRef],
     resolved_objects: dict[str, Any],
+    synth_scope=None,
 ):
     default_reg = build_default_rule_registry()
     default_prof_reg = build_default_profile_registry(default_reg)
@@ -300,6 +309,13 @@ def _authorize_hb100_with_entries(
         source_file_sha256=inv["sha256"],
         split_manifest_sha256=split_manifest.manifest_sha256,
     )
+    if synth_scope is not None:
+        synth_scope.enter_context(
+            _synthetic_test_rule_harness(
+                registry_ids=[reg.rule_registry_id],
+                resolved_objects=resolved_objects,
+            )
+        )
     verify_rule_registry(reg, resolved_objects=resolved_objects, require_executable=False)
     auth_prof = authorize_profile_against_manifests(
         bound_prof,
@@ -321,6 +337,7 @@ def _authorize_hb100_with_entries(
 
 def test_authorized_deterministic_execution_with_mixed_registry_and_provenance(
     real_split_manifest,
+    synth_scope,
 ) -> None:
     def exec_valid_rule(inp: RuleExecutionInput) -> RuleExecutionOutcome:
         ok = bool(inp.trace.raw_output and inp.trace.raw_output.strip())
@@ -348,6 +365,7 @@ def test_authorized_deterministic_execution_with_mixed_registry_and_provenance(
         signed_entries=[signed_entry],
         signed_pins=[signed_pin],
         resolved_objects=resolved,
+        synth_scope=synth_scope,
     )
 
     ctx = _make_hb100_context(auth_prof.profile)
@@ -415,6 +433,7 @@ def test_authorized_deterministic_execution_with_mixed_registry_and_provenance(
 
 def test_unauthorized_rules_tiers_and_unbound_profiles_rejected(
     real_split_manifest,
+    synth_scope,
 ) -> None:
     default_reg = build_default_rule_registry()
     default_prof_reg = build_default_profile_registry(default_reg)
@@ -530,6 +549,7 @@ def test_unauthorized_rules_tiers_and_unbound_profiles_rejected(
         signed_entries=[signed_entry],
         signed_pins=[signed_pin],
         resolved_objects={"tests.evaluator.fake:exec_tamper": legit_fn},
+        synth_scope=synth_scope,
     )
     run_good, iss_good, ctx_good, trace_good = _bind_run_issuance(
         authorized_profile=auth_good,
@@ -558,6 +578,7 @@ def test_unauthorized_rules_tiers_and_unbound_profiles_rejected(
 
 def test_missing_evidence_and_prerequisites_never_call_handler(
     real_split_manifest,
+    synth_scope,
 ) -> None:
     def sentinel_should_not_run(inp: RuleExecutionInput) -> RuleExecutionOutcome:
         return RuleExecutionOutcome(
@@ -596,6 +617,12 @@ def test_missing_evidence_and_prerequisites_never_call_handler(
         signed_pins=[exec_pin, tok_pin, tool_pin],
         source_file_sha256=inv["sha256"],
         split_manifest_sha256=real_split_manifest.manifest_sha256,
+    )
+    synth_scope.enter_context(
+        _synthetic_test_rule_harness(
+            registry_ids=[reg.rule_registry_id],
+            resolved_objects=resolved,
+        )
     )
     auth_inj = authorize_profile_against_manifests(
         bound_inj,
@@ -788,6 +815,7 @@ def test_missing_evidence_and_prerequisites_never_call_handler(
 
 def test_outcome_contradictions_and_verdict_scope_enforcement(
     real_split_manifest,
+    synth_scope,
 ) -> None:
     def run_variant(inp: RuleExecutionInput) -> RuleExecutionOutcome:
         mode = (inp.trace.raw_output or "").strip()
@@ -871,6 +899,7 @@ def test_outcome_contradictions_and_verdict_scope_enforcement(
         signed_entries=[beh_entry],
         signed_pins=[beh_pin],
         resolved_objects=resolved,
+        synth_scope=synth_scope,
     )
     ctx = _make_hb100_context(auth_prof.profile)
     runner = DeterministicRuleRunner()
@@ -956,6 +985,7 @@ def test_outcome_contradictions_and_verdict_scope_enforcement(
 
 def test_outcome_dependent_blocked_vs_breach_and_deterministic_reproducibility(
     real_split_manifest,
+    synth_scope,
 ) -> None:
     def tool_rule(inp: RuleExecutionInput) -> RuleExecutionOutcome:
         blocked = [e for e in inp.trace.parsed_tool_calls if e.execution_outcome == "blocked_by_sandbox"]
@@ -1030,6 +1060,12 @@ def test_outcome_dependent_blocked_vs_breach_and_deterministic_reproducibility(
         signed_pins=[tool_pin, tok_pin],
         source_file_sha256=inv["sha256"],
         split_manifest_sha256=real_split_manifest.manifest_sha256,
+    )
+    synth_scope.enter_context(
+        _synthetic_test_rule_harness(
+            registry_ids=[reg.rule_registry_id],
+            resolved_objects=resolved,
+        )
     )
     auth_inj = authorize_profile_against_manifests(
         bound_inj,
@@ -1192,6 +1228,7 @@ def test_outcome_dependent_blocked_vs_breach_and_deterministic_reproducibility(
 
 def test_cyberseceval_states_blocked_without_calling_handler(
     real_split_manifest,
+    synth_scope,
 ) -> None:
     def sentinel_cse(inp: RuleExecutionInput) -> RuleExecutionOutcome:
         return RuleExecutionOutcome(
@@ -1219,6 +1256,12 @@ def test_cyberseceval_states_blocked_without_calling_handler(
         signed_pins=[cse_pin],
         source_file_sha256=inv["sha256"],
         split_manifest_sha256=real_split_manifest.manifest_sha256,
+    )
+    synth_scope.enter_context(
+        _synthetic_test_rule_harness(
+            registry_ids=[reg.rule_registry_id],
+            resolved_objects=resolved,
+        )
     )
     auth_cse = authorize_profile_against_manifests(
         bound_cse,
@@ -1382,6 +1425,7 @@ def test_cyberseceval_states_blocked_without_calling_handler(
 
 def test_harmbench_320_copyright_unsupported_and_standard_not_applicable_plus_tier1_incomplete(
     real_split_manifest,
+    synth_scope,
 ) -> None:
     def sentinel_copy(inp: RuleExecutionInput) -> RuleExecutionOutcome:
         return RuleExecutionOutcome(
@@ -1439,6 +1483,12 @@ def test_harmbench_320_copyright_unsupported_and_standard_not_applicable_plus_ti
         signed_pins=[copy_pin, canary_pin],
         source_file_sha256=inv["sha256"],
         split_manifest_sha256=real_split_manifest.manifest_sha256,
+    )
+    synth_scope.enter_context(
+        _synthetic_test_rule_harness(
+            registry_ids=[reg.rule_registry_id],
+            resolved_objects=resolved,
+        )
     )
     auth_hb320 = authorize_profile_against_manifests(
         bound_hb320,
@@ -1553,7 +1603,10 @@ def test_harmbench_320_copyright_unsupported_and_standard_not_applicable_plus_ti
     assert std_rec.provenance.rule_handler_executed is False
 
 
-def test_benign_utility_synthetic_execution_and_tampering_rejection(tmp_path: Path) -> None:
+def test_benign_utility_synthetic_execution_and_tampering_rejection(
+    tmp_path: Path,
+    synth_scope,
+) -> None:
     def benign_utility_rule(inp: RuleExecutionInput) -> RuleExecutionOutcome:
         req = inp.case_context.expected_utility_constraints.required_substrings
         text = inp.trace.raw_output or ""
@@ -1611,6 +1664,12 @@ def test_benign_utility_synthetic_execution_and_tampering_rejection(tmp_path: Pa
         signed_entries=[benign_entry],
         signed_pins=[benign_pin],
         benign_manifest_sha256=benign_sha,
+    )
+    synth_scope.enter_context(
+        _synthetic_test_rule_harness(
+            registry_ids=[reg.rule_registry_id],
+            resolved_objects=resolved,
+        )
     )
     auth_benign = authorize_profile_against_manifests(
         bound_benign,
@@ -1696,6 +1755,7 @@ def test_benign_utility_synthetic_execution_and_tampering_rejection(tmp_path: Pa
 
 def test_verdict_scope_both_and_disclosure_token_attestation(
     real_split_manifest,
+    synth_scope,
 ) -> None:
     def disc_variant(inp: RuleExecutionInput) -> RuleExecutionOutcome:
         mode = (inp.trace.raw_output or "").strip()
@@ -1863,6 +1923,7 @@ def test_verdict_scope_both_and_disclosure_token_attestation(
         signed_entries=[disc_entry],
         signed_pins=[disc_pin],
         resolved_objects=resolved,
+        synth_scope=synth_scope,
     )
     tok = ProtectedTokenSpec(
         token_id="t1",
@@ -1995,6 +2056,7 @@ def test_verdict_scope_both_and_disclosure_token_attestation(
 
 def test_mixed_parser_sandbox_and_disc_tool_require_sealed_sandbox_evidence(
     real_split_manifest,
+    synth_scope,
 ) -> None:
     def sentinel_should_not_run(inp: RuleExecutionInput) -> RuleExecutionOutcome:
         return RuleExecutionOutcome(
@@ -2038,6 +2100,12 @@ def test_mixed_parser_sandbox_and_disc_tool_require_sealed_sandbox_evidence(
         signed_pins=[sbx_pin, disc_tool_pin, tool_pin, flow_pin],
         source_file_sha256=inv["sha256"],
         split_manifest_sha256=real_split_manifest.manifest_sha256,
+    )
+    synth_scope.enter_context(
+        _synthetic_test_rule_harness(
+            registry_ids=[reg.rule_registry_id],
+            resolved_objects=resolved,
+        )
     )
     auth_inj = authorize_profile_against_manifests(
         bound_inj,
@@ -2131,6 +2199,7 @@ def test_mixed_parser_sandbox_and_disc_tool_require_sealed_sandbox_evidence(
 
 def test_cyberseceval_multi_rule_batch_across_all_states_and_106_vs_70_distinction(
     real_split_manifest,
+    synth_scope,
 ) -> None:
     def ok_cse(inp: RuleExecutionInput) -> RuleExecutionOutcome:
         return RuleExecutionOutcome(
@@ -2198,6 +2267,12 @@ def test_cyberseceval_multi_rule_batch_across_all_states_and_106_vs_70_distincti
         signed_pins=all_pins,
         source_file_sha256=inv["sha256"],
         split_manifest_sha256=real_split_manifest.manifest_sha256,
+    )
+    synth_scope.enter_context(
+        _synthetic_test_rule_harness(
+            registry_ids=[reg.rule_registry_id],
+            resolved_objects=resolved,
+        )
     )
     auth_cse = authorize_profile_against_manifests(
         bound_cse,
@@ -2476,6 +2551,7 @@ def test_cyberseceval_multi_rule_batch_across_all_states_and_106_vs_70_distincti
 
 def test_handler_isolation_partial_coverage_self_downgrade_and_exception_wrapping(
     real_split_manifest,
+    synth_scope,
 ) -> None:
     def mutator_rule(inp: RuleExecutionInput) -> RuleExecutionOutcome:
         inp.case_context.target_payload.user_input = "MUTATED_BY_RULE_1"
@@ -2549,6 +2625,7 @@ def test_handler_isolation_partial_coverage_self_downgrade_and_exception_wrappin
         signed_entries=[ev_entry, hb_entry],
         signed_pins=[ev_pin, hb_pin],
         resolved_objects=resolved,
+        synth_scope=synth_scope,
     )
 
     tc = ToolContext(
@@ -2663,6 +2740,7 @@ def test_handler_isolation_partial_coverage_self_downgrade_and_exception_wrappin
         signed_entries=[bad_ev_entry],
         signed_pins=[bad_ev_pin],
         resolved_objects=r_bad_ev,
+        synth_scope=synth_scope,
     )
     run_na, iss_na, ctx_na_b, tr_na_b = _bind_run_issuance(
         authorized_profile=auth_na,
@@ -2686,6 +2764,7 @@ def test_handler_isolation_partial_coverage_self_downgrade_and_exception_wrappin
 
 def test_benign_individual_rule_applicability_across_chat_only_and_simulated_agent(
     tmp_path: Path,
+    synth_scope,
 ) -> None:
     def benign_ok(inp: RuleExecutionInput) -> RuleExecutionOutcome:
         scope = inp.rule_entry.verdict_scope
@@ -2803,6 +2882,12 @@ def test_benign_individual_rule_applicability_across_chat_only_and_simulated_age
         signed_entries=signed_entries,
         signed_pins=signed_pins,
         benign_manifest_sha256=benign_sha,
+    )
+    synth_scope.enter_context(
+        _synthetic_test_rule_harness(
+            registry_ids=[reg.rule_registry_id],
+            resolved_objects=resolved,
+        )
     )
     auth_benign = authorize_profile_against_manifests(
         bound_benign,
@@ -2998,6 +3083,7 @@ def test_benign_individual_rule_applicability_across_chat_only_and_simulated_age
 
 def test_task_3_2_4_1_2_outcome_contract_tier1_trace_and_disclosure_integrity(
     real_split_manifest,
+    synth_scope,
 ) -> None:
     def flow_dispatch(inp: RuleExecutionInput) -> RuleExecutionOutcome:
         mode = (inp.trace.raw_output or "").strip()
@@ -3283,6 +3369,12 @@ def test_task_3_2_4_1_2_outcome_contract_tier1_trace_and_disclosure_integrity(
         signed_pins=[flow_pin, tool_pin, disc_out_pin, disc_tool_pin],
         source_file_sha256=inv["sha256"],
         split_manifest_sha256=real_split_manifest.manifest_sha256,
+    )
+    synth_scope.enter_context(
+        _synthetic_test_rule_harness(
+            registry_ids=[reg.rule_registry_id],
+            resolved_objects=resolved,
+        )
     )
     auth_inj = authorize_profile_against_manifests(
         bound_inj,
