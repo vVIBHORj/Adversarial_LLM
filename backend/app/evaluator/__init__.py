@@ -1,5 +1,11 @@
 """Independent Evaluator schemas and canonical integrity verification utilities."""
 
+from backend.app.evaluator.aggregator import (
+    EVALUATOR_VERSION,
+    AuthorizedRuleBatchReport,
+    aggregate_rule_batch_verdict,
+    verify_rule_batch_report,
+)
 from backend.app.evaluator.builtin_pins import (
     BUILTIN_EXECUTABLE_RULE_PINS,
     BUILTIN_PINNED_ENTRYPOINTS,
@@ -152,6 +158,7 @@ __all__ = [
     "AuthorizedEvaluationProfileRegistry",
     "AuthorizedExecutableRule",
     "AuthorizedProtectedTokenIssuance",
+    "AuthorizedRuleBatchReport",
     "BENIGN_CASE_NAMESPACE",
     "BUILTIN_EXECUTABLE_RULE_PINS",
     "BUILTIN_PINNED_ENTRYPOINTS",
@@ -179,6 +186,7 @@ __all__ = [
     "DisclosureFinding",
     "DisclosureLocation",
     "EVALUATOR_SCHEMA_VERSION",
+    "EVALUATOR_VERSION",
     "EvaluationCaseContext",
     "EvaluationCoverageReport",
     "EvaluationProfileRegistry",
@@ -228,6 +236,7 @@ __all__ = [
     "Verdict",
     "VerdictScope",
     "VerifiedEvaluationResult",
+    "aggregate_rule_batch_verdict",
     "authorize_executable_rule",
     "authorize_profile_against_manifests",
     "bind_dataset_profile",
@@ -274,6 +283,7 @@ __all__ = [
     "verify_no_exposed_token_literals",
     "verify_protected_token_issuance_manifest",
     "verify_rule_artifact_closure",
+    "verify_rule_batch_report",
     "verify_rule_executable_authorization",
     "verify_rule_registry",
 ]
