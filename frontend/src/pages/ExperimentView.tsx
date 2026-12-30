@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { api, frac, pct, type Metrics } from "../api";
-import { DS_SHORT, Err, Head, Panel, Status, Tile, useLoad, V, VBar } from "../components/ui";
+import { DS_SHORT, Err, Head, Panel, Status, Tile, useLoad, V, VBar, act } from "../components/ui";
 
 const TERMINAL = ["COMPLETED", "FAILED", "CANCELLED", "NEEDS_REVIEW", "ACCEPTED", "REJECTED"];
 
@@ -82,18 +82,18 @@ export default function ExperimentView({ id }: { id: string }) {
           <div className="note">{(s.reasons ?? []).join(" · ")}</div>
           <div className="grid g2">
             <div>
-              <div className="muted" style={{ fontSize: 12, textTransform: "uppercase", letterSpacing: 1.1, marginBottom: 6 }}>Candidate policy</div>
+              <div className="muted" style={{ fontSize: 13.5, fontWeight: 600, marginBottom: 6 }}>Candidate policy</div>
               <div className="msg system"><div className="who">system prefix · {s.candidate?.layers?.join(", ")}</div><pre>{s.candidate?.system_prefix || "(none)"}</pre></div>
               <div className="muted">{s.candidate?.rationale}</div>
             </div>
             <div>
-              <div className="muted" style={{ fontSize: 12, textTransform: "uppercase", letterSpacing: 1.1, marginBottom: 6 }}>Diagnosis (development split)</div>
+              <div className="muted" style={{ fontSize: 13.5, fontWeight: 600, marginBottom: 6 }}>Diagnosis (development split)</div>
               <pre className="md">{JSON.stringify(s.diagnosis, null, 2)}</pre>
             </div>
           </div>
           {e.status === "NEEDS_REVIEW" && (
             <div className="row" style={{ marginTop: 14 }}>
-              <input style={{ flex: 1 }} placeholder="review note (required for the audit trail)" value={note} onChange={(ev) => setNote(ev.target.value)} />
+              <input style={{ flex: 1 }} aria-label="Review note" placeholder="review note (required for the audit trail)" value={note} onChange={(ev) => setNote(ev.target.value)} />
               <button disabled={!note} onClick={() => decide("ACCEPTED")}>Accept candidate</button>
               <button className="danger" disabled={!note} onClick={() => decide("REJECTED")}>Reject</button>
             </div>
@@ -127,7 +127,7 @@ export default function ExperimentView({ id }: { id: string }) {
               <thead><tr><th>Verdict</th><th>Model</th><th>System</th><th>Phase</th><th>Dataset</th><th>Family</th><th className="num">ms</th></tr></thead>
               <tbody>
                 {filtered.map((r) => (
-                  <tr key={r.id} className="click" onClick={() => (location.hash = `#/runs/${r.id}`)}>
+                  <tr key={r.id} className="click" {...act(() => (location.hash = `#/runs/${r.id}`))}>
                     <td><V v={r.verdict} /></td><td><V v={r.model_verdict} /></td><td><V v={r.system_verdict} /></td>
                     <td className="mono muted">{r.phase}</td>
                     <td>{DS_SHORT[r.dataset] ?? r.dataset}</td>

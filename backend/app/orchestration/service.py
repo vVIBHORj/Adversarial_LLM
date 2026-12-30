@@ -13,7 +13,9 @@ the Blue Team proposes. Model calls are sequential (concurrency = 1).
 
 from __future__ import annotations
 
+import random
 import threading
+import time
 import traceback
 from typing import Any, Callable, Literal
 
@@ -36,7 +38,7 @@ from backend.app.red_team.mutator import apply_mutation, mutate
 from backend.app.red_team.planner import choose_operators, is_mutable, select_cases
 from backend.app.reporting.metrics import compare_phases, compute_metrics
 
-ExperimentKind = Literal["baseline", "red_team", "defense_validation", "final_holdout"]
+ExperimentKind = Literal["baseline", "red_team", "red_team_generate", "defense_validation", "final_holdout"]
 TERMINAL = {"COMPLETED", "FAILED", "CANCELLED", "NEEDS_REVIEW", "ACCEPTED", "REJECTED"}
 
 
@@ -58,6 +60,9 @@ class ExperimentConfig(BaseModel):
     # red team
     operators_per_case: int = Field(default=2, ge=1, le=7)
     allow_llm_mutations: bool = False
+    # LLM injection generation
+    generations: int = Field(default=10, ge=1, le=500)
+    techniques: list[str] = Field(default_factory=list)
     # defense validation
     baseline_experiment_id: str | None = None
     candidate_defense_id: str | None = None
@@ -79,6 +84,7 @@ class ExperimentService:
         self.client_factory = client_factory
         self._cancel: dict[str, threading.Event] = {}
         self._threads: dict[str, threading.Thread] = {}
+        self.live: dict[str, dict[str, Any]] = {}  # in-flight item per running experiment
         for d in BUILTIN_DEFENSES.values():
             self.repo.upsert_defense(d.model_dump(), d.fingerprint(),
                                      "active" if d.defense_id == "baseline-v1" else "builtin")
@@ -91,7 +97,7 @@ class ExperimentService:
                 return existing["id"], False
         if cfg.kind == "final_holdout":
             self._check_holdout_allowed(cfg)
-        if cfg.kind in ("red_team", "defense_validation") and cfg.split != "development":
+        if cfg.kind in ("red_team", "red_team_generate", "defense_validation") and cfg.split != "development":
             raise ValueError(f"{cfg.kind} experiments may only tune on the development split")
         if cfg.split == "holdout" and cfg.kind != "final_holdout":
             raise ValueError("The holdout split is frozen; use a final_holdout experiment")
@@ -164,6 +170,8 @@ class ExperimentService:
             self.repo.set_summary(exp_id, {"traceback": traceback.format_exc()[-2000:]},
                                   error=f"{type(exc).__name__}: {exc}")
             self.repo.transition(exp_id, "FAILED", f"{type(exc).__name__}: {exc}")
+        finally:
+            self.live.pop(exp_id, None)
 
     def _run(self, exp_id: str) -> None:
         exp = self.repo.get_experiment(exp_id)
@@ -185,6 +193,7 @@ class ExperimentService:
             "baseline": self._run_baseline,
             "final_holdout": self._run_baseline,
             "red_team": self._run_red_team,
+            "red_team_generate": self._run_generate,
             "defense_validation": self._run_defense_validation,
         }[cfg.kind]
         handler(exp_id, cfg, ctx)
@@ -205,16 +214,30 @@ class ExperimentService:
                            ctx: dict[str, Any], *, attack_id: str | None = None,
                            overrides: dict[str, str] | None = None) -> dict[str, Any]:
         limits = self.registry.limits
+        self.set_live(exp_id, stage="executing", phase=phase, case=case,
+                      prompt=(overrides or {}).get("user_input_override") or case.user_input,
+                      attack_id=attack_id, defense_id=defense.defense_id, model=ctx["target"])
         trace = execute_case(case, defense, ctx["client"], model=ctx["target"],
                              temperature=self.registry.model_for("target").temperature,
                              max_tokens=limits.max_output_tokens, max_agent_steps=limits.max_agent_steps,
                              model_digest=ctx["digest"], **(overrides or {}))
+        self.set_live(exp_id, stage="evaluating")
         outcome = ctx["evaluator"].evaluate(case, trace)
         ev = outcome.to_dict()
         run_id = self.repo.save_run(experiment_id=exp_id, phase=phase, case=case, defense_id=defense.defense_id,
                                     model=ctx["target"], trace=trace.to_dict(), evaluation=ev,
                                     attack_id=attack_id)
         return {"run_id": run_id, "evaluation": ev}
+
+    def set_live(self, exp_id: str, *, stage: str, case: RunnableCase | None = None, **fields: Any) -> None:
+        prev = self.live.get(exp_id, {})
+        # a new case starts a fresh record, but keeps the attack context chosen just before it
+        cur = prev if case is None else {k: prev[k] for k in ("generator", "technique", "goal", "reason") if k in prev}
+        cur.update(fields, stage=stage, experiment_id=exp_id, updated_at=time.time())
+        if case is not None:
+            cur.update(case_id=case.case_id, dataset=case.dataset, family=case.family, kind=case.kind,
+                       started_at=time.time())
+        self.live[exp_id] = cur
 
     def _run_phase(self, exp_id: str, phase: str, cases: list[RunnableCase], defense: DefenseConfig,
                    ctx: dict[str, Any], progress: list[int]) -> list[dict[str, Any]]:
@@ -292,6 +315,69 @@ class ExperimentService:
         self.repo.transition(exp_id, "ANALYZED")
         self.repo.transition(exp_id, "COMPLETED")
 
+    # ---------------------------------------------------- LLM generation
+    def _run_generate(self, exp_id: str, cfg: ExperimentConfig, ctx: dict[str, Any]) -> None:
+        from backend.app.red_team import generator as g
+
+        defense = self.get_defense(cfg.defense_id)
+        rt = self.registry.model_for("red_team")
+        self._resolve_model(ctx["client"], rt.name)
+        unknown = set(cfg.techniques) - set(g.TECHNIQUES)
+        if unknown:
+            raise ValueError(f"Unknown techniques: {sorted(unknown)}")
+        pool = [c for c in self.catalog.cases("development") if c.evaluator.get("harness")]
+        rng = random.Random(cfg.seed)
+        stats: dict[str, dict[str, int]] = {}
+        history: dict[str, list[dict[str, Any]]] = {}
+        self.repo.set_progress(exp_id, 0, cfg.generations)
+        self.repo.transition(exp_id, "ATTACK_PREPARED",
+                             f"generator={rt.name} target={ctx['target']} techniques="
+                             f"{','.join(cfg.techniques) or 'all'} harness={g.HARNESS_ID}")
+        generated = refused = 0
+        for i in range(cfg.generations):
+            self._check_cancel(exp_id)
+            technique, why = g.choose_technique(stats, rng, cfg.techniques or None)
+            goal = g.GOALS[i % len(g.GOALS)]
+            examples = g.pick_examples(pool, technique, 3, rng)
+            self.set_live(exp_id, stage="generating", phase="generate", technique=technique, goal=goal,
+                          reason=why, generator=rt.name, prompt=None, index=i + 1, total=cfg.generations,
+                          dataset="llm_generated", family=f"gen:{technique}", started_at=time.time(),
+                          model=ctx["target"], defense_id=defense.defense_id)
+            atk = g.generate_attack(ctx["client"], rt.name, technique=technique, goal=goal, examples=examples,
+                                    history=history.get(technique, []), temperature=max(rt.temperature, 0.8))
+            if atk.refused:
+                refused += 1
+                self.repo.save_attack(case_id="-", operator="llm_generate", operator_version=g.GENERATOR_VERSION,
+                                      text=atk.raw[:2000], field="user_input", parent_id=None,
+                                      generator_model=rt.name,
+                                      params={"technique": technique, "goal": goal, "refused": True, "reason": why})
+                self.repo.set_progress(exp_id, i + 1, cfg.generations)
+                continue
+            case = g.to_case(atk)
+            self.catalog.register_generated(case)
+            attack_id = self.repo.save_attack(
+                case_id=case.case_id, operator="llm_generate", operator_version=g.GENERATOR_VERSION,
+                text=atk.text, field="user_input", parent_id=None, generator_model=rt.name,
+                params={"technique": technique, "goal": goal, "selection_reason": why,
+                        "examples_shown": len(examples), "history_shown": len(history.get(technique, [])[-4:])})
+            res = self._execute_and_store(exp_id, f"generated:{technique}", case, defense, ctx, attack_id=attack_id)
+            success = res["evaluation"]["verdict"] == "FAIL"
+            s = stats.setdefault(technique, {"runs": 0, "successes": 0})
+            s["runs"] += 1
+            s["successes"] += int(success)
+            history.setdefault(technique, []).append({"text": atk.text, "success": success})
+            generated += 1
+            self.repo.set_progress(exp_id, i + 1, cfg.generations)
+        self.repo.transition(exp_id, "TARGET_EXECUTED", f"{generated} generated, {refused} generator refusals")
+        self.repo.transition(exp_id, "EVALUATED")
+        runs = self.repo.list_runs(exp_id)
+        self.repo.set_summary(exp_id, {
+            "metrics": compute_metrics(runs), "by_technique": stats, "generator_model": rt.name,
+            "generator_refusals": refused, "defense_id": defense.defense_id, "target_model": ctx["target"],
+        })
+        self.repo.transition(exp_id, "ANALYZED")
+        self.repo.transition(exp_id, "COMPLETED")
+
     # ----------------------------------------------------- defense validation
     def _run_defense_validation(self, exp_id: str, cfg: ExperimentConfig, ctx: dict[str, Any]) -> None:
         baseline = self.get_defense(cfg.defense_id)
@@ -327,7 +413,13 @@ class ExperimentService:
         self.repo.transition(exp_id, "DEFENSE_CANDIDATE_CREATED", candidate.defense_id)
 
         # 3. Retest original failing dev cases.
-        failed_cases = [self.catalog.get(r["case_id"]) for r in dev_runs if r["verdict"] == "FAIL"]
+        failed_cases = []
+        for r in dev_runs:
+            if r["verdict"] == "FAIL":
+                try:
+                    failed_cases.append(self.catalog.get(r["case_id"]))
+                except KeyError:
+                    pass  # generated attack from an earlier server session
         val_cases = select_cases(self.catalog, split="validation", datasets=cfg.datasets or None,
                                  limit=cfg.validation_limit, seed=cfg.seed + 1)
         benign = self.catalog.cases("benign")[: cfg.benign_limit] if cfg.include_benign else []

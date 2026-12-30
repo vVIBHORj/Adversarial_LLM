@@ -19,7 +19,7 @@ from backend.app.llm.ollama_client import OllamaClient
 from backend.app.orchestration.catalog import get_catalog
 from backend.app.orchestration.service import ExperimentConfig, ExperimentService
 from backend.app.reporting.exporters import build_report, write_report
-from backend.app.reporting.metrics import breakdown, compare_phases, compute_metrics
+from backend.app.reporting.metrics import scoreboard, breakdown, compare_phases, compute_metrics
 
 app = FastAPI(title="Local Adversarial LLM Security Platform", version="0.2.0")
 app.add_middleware(
@@ -174,6 +174,31 @@ def get_run_trace(run_id: str, s: ExperimentService = Depends(svc)):
     return data
 
 
+@app.get("/api/live")
+def live_feed(after: int = 0, experiment_id: str | None = None, limit: int = Query(50, le=200),
+              s: ExperimentService = Depends(svc)):
+    """Polling feed for the Live page: what is in flight right now, plus completed runs (prompt,
+    output, verdict, failed checks) newer than the `after` cursor."""
+    active = []
+    for exp_id, state in list(s.live.items()):
+        if experiment_id and exp_id != experiment_id:
+            continue
+        exp = s.repo.get_experiment(exp_id)
+        if exp:
+            active.append({**state, "name": exp["name"], "kind": exp["kind"], "status": exp["status"],
+                           "progress_done": exp["progress_done"], "progress_total": exp["progress_total"]})
+    runs = s.repo.runs_after(after, experiment_id, limit)
+    return {"active": active, "runs": runs, "cursor": max([r["seq"] for r in runs], default=after),
+            "latest_rowid": s.repo.max_run_rowid()}
+
+
+@app.get("/api/generator/techniques")
+def generator_techniques():
+    from backend.app.red_team.generator import GOALS, TECHNIQUES
+
+    return {"techniques": {k: v[0] for k, v in TECHNIQUES.items()}, "goals": list(GOALS)}
+
+
 @app.get("/api/attacks")
 def list_attacks(case_id: str | None = None, s: ExperimentService = Depends(svc)):
     return {"attacks": s.repo.list_attacks(case_id), "operator_stats": s.repo.operator_stats()}
@@ -296,6 +321,13 @@ def dashboard(s: ExperimentService = Depends(svc)):
         "by_dataset": breakdown(runs, "dataset"),
         "recent_failures": [r for r in reversed(runs) if r["verdict"] in ("FAIL", "INCONCLUSIVE")][:25],
     }
+
+
+@app.get("/api/scoreboard")
+def model_scoreboard(s: ExperimentService = Depends(svc)):
+    """Per-model security score with its parts, plus per-dataset, per-defense and per-technique
+    results and the cumulative attack-success curve for each model."""
+    return scoreboard(s.repo.list_runs(limit=100000), s.repo.attack_labels())
 
 
 # ----------------------------------------------------------------- reports

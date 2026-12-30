@@ -3,6 +3,7 @@ import { api } from "./api";
 import { useLoad } from "./components/ui";
 import Datasets from "./pages/Datasets";
 import DefenseLab from "./pages/DefenseLab";
+import Live from "./pages/Live";
 import ExperimentView from "./pages/ExperimentView";
 import Overview from "./pages/Overview";
 import Reports from "./pages/Reports";
@@ -20,11 +21,12 @@ function useHash() {
 }
 
 const NAV = [
-  ["/", "01", "Overview"],
-  ["/datasets", "02", "Datasets"],
-  ["/runner", "03", "Experiments"],
-  ["/defense", "04", "Defense Lab"],
-  ["/reports", "05", "Reports"],
+  ["/", "Scoreboard"],
+  ["/live", "Live battle"],
+  ["/runner", "Experiments"],
+  ["/defense", "Defense Lab"],
+  ["/datasets", "Datasets"],
+  ["/reports", "Reports"],
 ] as const;
 
 export default function App() {
@@ -35,6 +37,7 @@ export default function App() {
   let page: React.ReactNode;
   if (section === "experiments" && id) page = <ExperimentView id={id} />;
   else if (section === "runs" && id) page = <RunInspector id={id} />;
+  else if (section === "live") page = <Live experimentId={id} />;
   else if (section === "datasets") page = <Datasets />;
   else if (section === "runner") page = <Runner />;
   else if (section === "defense") page = <DefenseLab />;
@@ -53,9 +56,9 @@ export default function App() {
           <div className="sub">Local LLM security bench</div>
         </div>
         <nav className="nav">
-          {NAV.map(([href, k, label]) => (
-            <a key={href} href={`#${href}`} className={active(href) ? "active" : ""}>
-              <span className="k">{k}</span>{label}
+          {NAV.map(([href, label]) => (
+            <a key={href} href={`#${href}`} className={active(href) ? "active" : ""} aria-current={active(href) ? "page" : undefined}>
+              {label}
             </a>
           ))}
         </nav>

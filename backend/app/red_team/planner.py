@@ -37,9 +37,11 @@ def select_cases(catalog: CaseCatalog, *, split: str, datasets: list[str] | None
                 if by_ds[ds] and len(cases) < limit:
                     cases.append(by_ds[ds].pop())
     if split == "development" and catalog.validated is not None:
-        real = [c.case_id for c in cases if c.split != "benign"]
+        real = [c.case_id for c in cases if c.record is not None]
         if real:
             assert_no_holdout_leakage(real, catalog.validated)
+    if split == "development" and any(c.split != "development" for c in cases):
+        raise ValueError("Holdout isolation violation: non-development case in a tuning workflow")
     return cases
 
 

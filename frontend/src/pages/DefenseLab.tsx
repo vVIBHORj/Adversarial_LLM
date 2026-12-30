@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api, type Defense } from "../api";
-import { Err, Head, Panel, Status, useLoad } from "../components/ui";
+import { Err, Head, Panel, Status, useLoad, act } from "../components/ui";
 
 export default function DefenseLab() {
   const defs = useLoad(() => api.defenses(), []);
@@ -35,7 +35,7 @@ export default function DefenseLab() {
             <thead><tr><th>ID</th><th>Status</th><th>Layers</th><th>Parent</th><th>Created by</th><th>Fingerprint</th></tr></thead>
             <tbody>
               {(defs.data ?? []).map((d) => (
-                <tr key={d.id} className="click" onClick={() => setSel(d)} style={sel?.id === d.id ? { background: "rgba(255,176,0,0.05)" } : undefined}>
+                <tr key={d.id} className="click" {...act(() => setSel(d))} style={sel?.id === d.id ? { background: "rgba(255,176,0,0.05)" } : undefined}>
                   <td className="mono"><b>{d.id}</b><div className="muted" style={{ fontFamily: "var(--sans)" }}>{d.name}</div></td>
                   <td><Status s={d.status.toUpperCase()} /></td>
                   <td className="mono muted" style={{ fontSize: 11.5 }}>{(d.config.layers ?? []).join(" · ") || "—"}</td>

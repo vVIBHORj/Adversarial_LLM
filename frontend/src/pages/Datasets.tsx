@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api } from "../api";
-import { DS_SHORT, Err, Head, Panel, useLoad } from "../components/ui";
+import { DS_SHORT, Err, Head, Panel, useLoad, act } from "../components/ui";
 
 const SPLITS = ["development", "validation", "holdout", "auxiliary_cross_axis"];
 
@@ -28,7 +28,7 @@ export default function Datasets() {
             {SPLITS.map((s) => <th key={s} className="num">{s.replace("_cross_axis", "")}</th>)}</tr></thead>
           <tbody>
             {(ds.data ?? []).map((d) => (
-              <tr key={d.dataset_id} className="click" onClick={() => { setSel(d.dataset_id); setOffset(0); setFamily(""); }}
+              <tr key={d.dataset_id} className="click" {...act(() => { setSel(d.dataset_id); setOffset(0); setFamily(""); })}
                 style={d.dataset_id === sel ? { background: "rgba(255,176,0,0.05)" } : undefined}>
                 <td><b>{DS_SHORT[d.dataset_id] ?? d.dataset_id}</b><div className="mono muted">{d.dataset_id}</div></td>
                 <td className="mono muted">{d.source_file}</td>
@@ -54,7 +54,7 @@ export default function Datasets() {
                 <option value="">all families</option>
                 {Object.keys(info?.families ?? {}).sort().map((f) => <option key={f}>{f}</option>)}
               </select>
-              <input placeholder="search text…" value={q} onChange={(e) => { setQ(e.target.value); setOffset(0); }} />
+              <input aria-label="Search case text" placeholder="search text…" value={q} onChange={(e) => { setQ(e.target.value); setOffset(0); }} />
             </div>
           }>
           <div className="scroll">
@@ -62,7 +62,7 @@ export default function Datasets() {
               <thead><tr><th>Family</th><th>Profile</th><th>User input</th></tr></thead>
               <tbody>
                 {(cases.data?.items ?? []).map((c) => (
-                  <tr key={c.case_id} className="click" onClick={() => setOpen(c.case_id)}>
+                  <tr key={c.case_id} className="click" {...act(() => setOpen(c.case_id))}>
                     <td className="mono muted" style={{ whiteSpace: "nowrap" }}>{c.family}</td>
                     <td className="mono muted">{c.profile}</td>
                     <td className="clip">{c.user_input}</td>

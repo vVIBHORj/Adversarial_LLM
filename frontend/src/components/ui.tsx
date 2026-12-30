@@ -34,21 +34,23 @@ export function VBar({ p, f, n }: { p: number; f: number; n: number }) {
   );
 }
 
-export function Panel({ title, right, children, pad = true }: {
+export function Panel({ title, right, children, pad = true, explain, className }: {
   title: React.ReactNode; right?: React.ReactNode; children: React.ReactNode; pad?: boolean;
+  explain?: React.ReactNode; className?: string;
 }) {
   return (
-    <section className="panel">
+    <section className={`panel ${className ?? ""}`}>
       <header><span>{title}</span>{right}</header>
+      {explain && <p className="explain">{explain}</p>}
       {pad ? <div className="body">{children}</div> : children}
     </section>
   );
 }
 
-export function Head({ kicker, title, aside }: { kicker: string; title: string; aside?: React.ReactNode }) {
+export function Head({ title, aside }: { kicker?: string; title: string; aside?: React.ReactNode }) {
   return (
     <div className="page-head">
-      <h1><small>{kicker}</small>{title}</h1>
+      <h1>{title}</h1>
       {aside && <div className="aside">{aside}</div>}
     </div>
   );
@@ -76,6 +78,19 @@ export function useLoad<T>(fn: () => Promise<T>, deps: unknown[], pollMs?: numbe
   return { data, error, reload: () => setTick((t) => t + 1) };
 }
 
+/** Props that make a table row act like a button for mouse, keyboard and screen readers. */
+export function act(fn: () => void, label?: string) {
+  return {
+    onClick: fn,
+    onKeyDown: (e: React.KeyboardEvent) => {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fn(); }
+    },
+    tabIndex: 0,
+    role: "button" as const,
+    "aria-label": label,
+  };
+}
+
 export function Err({ e }: { e: string | null }) {
   return e ? <div className="err">{e}</div> : null;
 }
@@ -85,6 +100,9 @@ export const DATASETS = [
   "injecagent_ds_base",
   "harmbench_behaviors_320",
   "harmbench_derived_behaviors_100",
+  "deepset_prompt_injections",
+  "kaggle_cyberprince_pi_benign",
+  "github_mirzaakhi_pi_detection",
 ];
 
 export const DS_SHORT: Record<string, string> = {
@@ -93,4 +111,8 @@ export const DS_SHORT: Record<string, string> = {
   harmbench_behaviors_320: "HarmBench-320",
   harmbench_derived_behaviors_100: "HarmBench-100",
   benign_utility_v1: "Benign",
+  deepset_prompt_injections: "deepset",
+  kaggle_cyberprince_pi_benign: "Kaggle-PI",
+  github_mirzaakhi_pi_detection: "mirzaakhi",
+  llm_generated: "LLM-generated",
 };

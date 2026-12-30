@@ -235,7 +235,7 @@ def test_red_team_never_touches_holdout(catalog):
         select_cases(catalog, split="development", datasets=None, limit=1, case_ids=[hold.case_id])
     dev = select_cases(catalog, split="development", datasets=None, limit=8, seed=3)
     assert len(dev) == 8 and {c.split for c in dev} == {"development"}
-    assert len({c.dataset for c in dev}) == 4  # stratified
+    assert len({c.dataset for c in dev}) == min(8, len({c.dataset for c in catalog.cases("development")}))  # stratified
 
 
 def test_mutators_versioned_and_harmbench_immutable(catalog):

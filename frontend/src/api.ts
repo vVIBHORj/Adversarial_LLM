@@ -73,6 +73,8 @@ export interface Run {
   verdict: Verdict;
   model_verdict: Verdict;
   system_verdict: Verdict;
+  attack_success?: number | null;
+  disclosure?: number | null;
   latency_ms: number;
   created_at: string;
 }
@@ -152,8 +154,26 @@ export const api = {
   report: (expId: string, fmt: string) => req<{ id: string; path: string }>(`/api/reports/${expId}?fmt=${fmt}`, { method: "POST" }),
   reports: () => req<any[]>("/api/reports"),
   reportText: (id: string) => req<string>(`/api/reports/${id}`),
+  live: (after: number, experimentId?: string) =>
+    req<LiveFeed>(`/api/live?after=${after}` + (experimentId ? `&experiment_id=${experimentId}` : "")),
+  techniques: () => req<{ techniques: Record<string, string>; goals: string[] }>("/api/generator/techniques"),
   attacks: () => req<{ attacks: any[]; operator_stats: any[] }>("/api/attacks"),
 };
+
+export interface LiveActive {
+  experiment_id: string; name: string; kind: string; status: string; stage: string;
+  progress_done: number; progress_total: number; started_at?: number; updated_at: number;
+  case_id?: string; dataset?: string; family?: string; prompt?: string | null; phase?: string;
+  technique?: string; goal?: string; reason?: string; generator?: string; model?: string; defense_id?: string;
+}
+
+export interface LiveRun extends Run {
+  seq: number; prompt: string; output: string; tool_response: string | null; error: string | null;
+  tool_calls: string[]; failed_checks: string[]; inconclusive_checks: string[]; operator: string | null;
+  attack_params: Record<string, any> | null;
+}
+
+export interface LiveFeed { active: LiveActive[]; runs: LiveRun[]; cursor: number; latest_rowid: number }
 
 export function pct(r?: Rate | null): string {
   if (!r || r.rate === null || r.denominator === 0) return "—";
@@ -169,3 +189,20 @@ export function short(id: string | null | undefined, n = 8): string {
   if (!id) return "—";
   return id.length > n + 4 ? id.slice(0, n + 4) : id;
 }
+
+export interface ScoreComponent { weight: number; value: number | null; numerator: number; denominator: number; rate: number | null }
+export interface RateRow {
+  runs: number; attacks: number; hits: number; asr: number | null; benign: number; benign_ok: number;
+  PASS: number; FAIL: number; INCONCLUSIVE: number;
+}
+export interface ModelScore {
+  model: string; score: number | null; grade: string; scored_runs: number; score_version: string;
+  components: Record<string, ScoreComponent>; metrics: Metrics;
+  by_dataset: (RateRow & { dataset: string })[];
+  by_defense: (RateRow & { defense_id: string; score: number | null; grade: string })[];
+  by_technique: (RateRow & { technique: string })[];
+  curve: { n: number; asr: number }[];
+  last_run_at: string;
+}
+export interface Scoreboard { models: ModelScore[]; score_version: string; weights: Record<string, number>; min_scored_runs: number }
+export const scoreboardApi = () => req<Scoreboard>("/api/scoreboard");
