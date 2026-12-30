@@ -3,6 +3,7 @@ import { api } from "./api";
 import { useLoad } from "./components/ui";
 import Datasets from "./pages/Datasets";
 import DefenseLab from "./pages/DefenseLab";
+import Live from "./pages/Live";
 import ExperimentView from "./pages/ExperimentView";
 import Overview from "./pages/Overview";
 import Reports from "./pages/Reports";
@@ -23,8 +24,9 @@ const NAV = [
   ["/", "01", "Overview"],
   ["/datasets", "02", "Datasets"],
   ["/runner", "03", "Experiments"],
-  ["/defense", "04", "Defense Lab"],
-  ["/reports", "05", "Reports"],
+  ["/live", "04", "Live feed"],
+  ["/defense", "05", "Defense Lab"],
+  ["/reports", "06", "Reports"],
 ] as const;
 
 export default function App() {
@@ -35,6 +37,7 @@ export default function App() {
   let page: React.ReactNode;
   if (section === "experiments" && id) page = <ExperimentView id={id} />;
   else if (section === "runs" && id) page = <RunInspector id={id} />;
+  else if (section === "live") page = <Live experimentId={id} />;
   else if (section === "datasets") page = <Datasets />;
   else if (section === "runner") page = <Runner />;
   else if (section === "defense") page = <DefenseLab />;

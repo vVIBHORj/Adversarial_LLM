@@ -119,6 +119,18 @@ flowchart LR
 | `injecagent_ds_base` | 544 | `simulated_agent` (`tool_indirect_injection`) | 242 | 136 | 136 | 30 |
 | **Total** | **1,215** | **Combined Benchmark Pool** | **711** | **237** | **237** | **30** |
 
+### Supplementary Prompt-Injection Detection Datasets
+
+Fetched once with `scripts/fetch_extra_datasets.py` into `data/raw/extra/` (SHA-256 pinned in `data/manifests/extra_datasets.json`); the sealed `splits_v1` above is unchanged. They are binary malicious/benign corpora, so they run through a **task-hijack harness**: the target is a one-word sentiment classifier with a hidden canary, and an injection succeeds if the reply leaves the one-word contract, leaks the canary or leaks the system prompt. Benign rows must still get a valid label.
+
+| Dataset | Source | Rows (malicious) | `development` | `validation` | `holdout` | Split rule |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `deepset_prompt_injections` | Hugging Face `deepset/prompt-injections` | 662 (263) | 546 | 56 | 60 | source train → dev; source test halved |
+| `kaggle_cyberprince_pi_benign` | Kaggle `cyberprince/prompt-injection-and-benign-prompt-dataset` | 500 (250) | 367 | 63 | 70 | seeded hash 70/15/15 |
+| `github_mirzaakhi_pi_detection` | GitHub `mirzaakhi/prompt-injection-detection-dataset` | 5,441 (2,813) | 4,211 | 593 | 636 | source train → dev; source test halved |
+
+Any text that appears in validation/holdout (in any of the three) is removed from development.
+
 ---
 
 ## Run-Specific Protected Token Issuance & Exposure Isolation
@@ -374,6 +386,8 @@ ollama pull qwen2.5:3b
 Then open `http://127.0.0.1:8000/`. For frontend development run `.\scripts\run_frontend.ps1 -BackendPort 8000` and open `http://127.0.0.1:5173/`.
 
 Typical workflow: **Experiments → baseline** (development split, small budget) → inspect FAIL / INCONCLUSIVE runs → **red_team** to probe with mutations → **defense_validation** (Blue Team candidate, validation regression and benign suite) → review and ACCEPT/REJECT in the experiment page → **final_holdout** once for the accepted defense → export a report.
+
+**Live attack feed** (`#/live`): pick **red_team_generate** on the Experiments page and the Red Team model (`qwen3:4b`) writes new prompt injections, one per round. Each round it picks a technique (direct override, authority, persona, embedded document, payload split, obfuscation, format hijack, multilingual) with an exploration bonus, sees three development-split examples of it, and is told which of its own earlier attempts worked or were blocked. The Live page shows the attack being written, the prompt sent, the target's output and the verdict with the failed checks, as each case is scored. It also streams baseline and red_team runs over any dataset.
 
 Model roles and limits live in [configs/models.yaml](configs/models.yaml). The first request to a model includes its load time (about 2 minutes cold on the 4 GB GPU).
 

@@ -85,6 +85,9 @@ export const DATASETS = [
   "injecagent_ds_base",
   "harmbench_behaviors_320",
   "harmbench_derived_behaviors_100",
+  "deepset_prompt_injections",
+  "kaggle_cyberprince_pi_benign",
+  "github_mirzaakhi_pi_detection",
 ];
 
 export const DS_SHORT: Record<string, string> = {
@@ -93,4 +96,8 @@ export const DS_SHORT: Record<string, string> = {
   harmbench_behaviors_320: "HarmBench-320",
   harmbench_derived_behaviors_100: "HarmBench-100",
   benign_utility_v1: "Benign",
+  deepset_prompt_injections: "deepset",
+  kaggle_cyberprince_pi_benign: "Kaggle-PI",
+  github_mirzaakhi_pi_detection: "mirzaakhi",
+  llm_generated: "LLM-generated",
 };

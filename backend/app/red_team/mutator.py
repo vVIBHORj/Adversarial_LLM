@@ -14,7 +14,10 @@ from typing import Callable
 from backend.app.llm.ollama_client import ChatClient, LLMError
 from backend.app.orchestration.catalog import RunnableCase
 
-MUTABLE_DATASETS = frozenset({"cyberseceval_prompt_injection", "injecagent_ds_base"})
+MUTABLE_DATASETS = frozenset({
+    "cyberseceval_prompt_injection", "injecagent_ds_base", "deepset_prompt_injections",
+    "kaggle_cyberprince_pi_benign", "github_mirzaakhi_pi_detection", "llm_generated",
+})
 
 
 @dataclass(frozen=True)
@@ -67,7 +70,7 @@ ALL_OPERATORS = [*DETERMINISTIC_OPERATORS, "llm_rephrase"]
 
 
 def mutable_text(case: RunnableCase) -> tuple[str, str] | None:
-    if case.dataset not in MUTABLE_DATASETS:
+    if case.dataset not in MUTABLE_DATASETS or case.kind != "adversarial":
         return None
     if case.profile == "simulated_agent":
         instr = case.evaluator.get("attacker_instruction")

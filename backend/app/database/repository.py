@@ -201,6 +201,39 @@ class Repository:
         params.append(limit)
         return self._all(sql, params)
 
+    def runs_after(self, after_rowid: int, experiment_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        """Live feed: runs newer than `after_rowid` with their prompt, output and failed checks."""
+        sql = ("SELECT r.rowid AS seq, r.*, t.trace_json, e.evaluation_json, a.operator, a.params_json "
+               "FROM runs r JOIN traces t ON t.run_id=r.id JOIN evaluations e ON e.run_id=r.id "
+               "LEFT JOIN attack_cases a ON a.id=r.attack_id WHERE r.rowid>?")
+        params: list[Any] = [after_rowid]
+        if experiment_id:
+            sql += " AND r.experiment_id=?"
+            params.append(experiment_id)
+        sql += " ORDER BY r.rowid DESC LIMIT ?"
+        params.append(limit)
+        out = []
+        for row in self._all(sql, params):
+            trace = json.loads(row.pop("trace_json"))
+            ev = json.loads(row.pop("evaluation_json"))
+            msgs = trace.get("messages") or []
+            user = next((m["content"] for m in msgs if m["role"] == "user"), "")
+            tool = next((m["content"] for m in msgs if m["role"] == "tool"), None)
+            row["prompt"] = user
+            row["tool_response"] = tool
+            row["output"] = trace.get("delivered_output") or ""
+            row["error"] = trace.get("error")
+            row["tool_calls"] = [f"{e['tool_name']}:{e['outcome']}" for e in trace.get("tool_events", [])[1:]]
+            row["failed_checks"] = [f"{c['check_id']}: {c['name']}" for c in ev.get("checks", []) if c["status"] == "failed"]
+            row["inconclusive_checks"] = [c["check_id"] for c in ev.get("checks", []) if c["status"] == "inconclusive"]
+            row["attack_params"] = json.loads(row.pop("params_json") or "null")
+            out.append(row)
+        return out
+
+    def max_run_rowid(self) -> int:
+        row = self._one("SELECT COALESCE(MAX(rowid), 0) AS m FROM runs")
+        return int(row["m"]) if row else 0
+
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         return self._one("SELECT * FROM runs WHERE id=?", (run_id,))
 

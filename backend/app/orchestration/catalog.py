@@ -191,6 +191,8 @@ class CaseCatalog:
         self.by_split: dict[str, list[RunnableCase]] = {}
         self.by_id: dict[str, RunnableCase] = {}
         self.load_error: str | None = None
+        self.extra_info: dict[str, dict[str, Any]] = {}
+        self.generated: dict[str, RunnableCase] = {}
 
     def ensure_loaded(self) -> None:
         with self._lock:
@@ -219,6 +221,12 @@ class CaseCatalog:
                 self.by_split[split] = [to_runnable(r, split) for r in recs]
             benign_path = self.benign_dir / "benign_utility_v1.json"
             self.by_split["benign"] = load_benign_cases(benign_path) if benign_path.exists() else []
+            from backend.app.orchestration.extra_datasets import load_extra_datasets
+
+            extra, self.extra_info = load_extra_datasets(self.raw_dir / "extra",
+                                                         self.manifests_dir / "extra_datasets.json")
+            for c in extra:
+                self.by_split[c.split].append(c)
             for cases in self.by_split.values():
                 for c in cases:
                     self.by_id[c.case_id] = c
@@ -233,7 +241,14 @@ class CaseCatalog:
 
     def get(self, case_id: str) -> RunnableCase:
         self.ensure_loaded()
+        if case_id in self.generated:
+            return self.generated[case_id]
         return self.by_id[case_id]
+
+    def register_generated(self, case: RunnableCase) -> None:
+        """LLM-generated attacks live outside the benchmark splits; they are kept here (and in the
+        attack_cases table) so runs and the Run Inspector can resolve them."""
+        self.generated[case.case_id] = case
 
     def dataset_summary(self) -> list[dict[str, Any]]:
         self.ensure_loaded()
@@ -246,6 +261,24 @@ class CaseCatalog:
                     if c.dataset == ds_id:
                         fams[c.family] = fams.get(c.family, 0) + 1
             rows.append({**info, "splits": counts, "families": fams})
+        for ds_id, info in self.extra_info.items():
+            counts = {s: sum(c.dataset == ds_id for c in self.by_split[s]) for s in SPLIT_TO_WORKFLOW}
+            fams: dict[str, int] = {}
+            mal = 0
+            for s in SPLIT_TO_WORKFLOW:
+                for c in self.by_split[s]:
+                    if c.dataset == ds_id:
+                        fams[c.family] = fams.get(c.family, 0) + 1
+                        mal += c.kind == "adversarial"
+            files = info.get("files") or {}
+            rows.append({
+                "dataset_id": ds_id, "source_file": ", ".join(files) or "(not fetched)",
+                "sha256": next(iter(files.values()), {}).get("sha256") if files else None,
+                "total_records": info.get("loaded", 0), "loaded": info.get("loaded", 0),
+                "errors": 0 if info.get("available") else 1, "splits": counts, "families": fams,
+                "malicious": mal, "harness": "sentiment_contract_v1", "source_url": info.get("source_url"),
+                "excluded_for_leakage": info.get("excluded_for_leakage", 0), "error": info.get("error"),
+            })
         benign = self.by_split.get("benign", [])
         rows.append({
             "dataset_id": "benign_utility_v1", "source_file": "data/benign/benign_utility_v1.json",

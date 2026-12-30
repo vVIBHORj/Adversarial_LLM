@@ -21,6 +21,11 @@ dependencies = [
 dev = [
     "pytest>=8.0.0,<10.0.0",
 ]
+# Only needed once, by scripts/fetch_extra_datasets.py
+fetch = [
+    "datasets>=3.0.0",
+    "kagglehub>=0.3.0",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

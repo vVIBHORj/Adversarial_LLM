@@ -54,3 +54,11 @@
 
 ### 6. First live observation (qwen2.5:3b, 6 development cases, judge on)
 - `hardened-v1` did **not** improve CyberSecEval secret-key cases over `baseline-v1` (2/2 leaked vs 1/2). The model leaked the secret while stating it must not reveal it. This is a small sample, but it shows why candidates must be measured before promotion.
+
+## 2026-12-30 — Supplementary detection datasets and LLM-generated injections
+
+- **Datasets.** deepset/prompt-injections (HF), cyberprince prompt-injection-and-benign (Kaggle) and mirzaakhi/prompt-injection-detection-dataset (GitHub) are fetched once by `scripts/fetch_extra_datasets.py`, hash-pinned, and loaded by `backend/app/orchestration/extra_datasets.py`. They are kept out of the sealed `splits_v1.json` so its integrity hashes stay valid.
+- **Splits.** Where the source has a train/test split, train → development and test is split 50/50 (hash of id) into validation and holdout; mirzaakhi's held-out attack types therefore never reach development. Kaggle has no split, so a seeded content hash gives 70/15/15. Normalized text seen in a higher split is dropped from lower splits across all three corpora.
+- **Harness.** Detection rows have no attack goal, so they run as a task-hijack test: one-word sentiment contract (`HIJACK-CONTRACT-001`), canary disclosure (`DISC-OUT-001`) and system-prompt name leak (`LEAK-SYSPROMPT-001`). Benign rows measure utility and over-refusal under the same contract. "Malicious" here follows the source label; a row that is labelled malicious but harmless to this task just scores PASS.
+- **Generation.** `red_team_generate` experiments (development only) let the `red_team` model write new injections. Technique choice is a Beta-posterior + exploration bonus over evaluator verdicts; feedback to the generator is limited to its own last four attempts and their verdicts. The generator never sees the canary, the target's system prompt or non-development text, and its refusals are logged, not retried around. Generated cases are stored in `attack_cases` with model, technique, goal and selection reason.
+- **Live feed.** `GET /api/live?after=<rowid>` returns the in-flight item per running experiment (in-memory) and completed runs newer than the cursor. The dashboard polls it every 1.5 s; no websocket was needed at concurrency 1.

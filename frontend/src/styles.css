@@ -202,3 +202,28 @@ button.danger { background: var(--fail); color: #fff; }
   .panel { overflow-x: auto; }
   .clip { max-width: 220px; }
 }
+
+/* ---------- Live feed ---------- */
+.live-now { padding: 4px 0 6px; }
+.live-now + .live-now { border-top: 1px solid var(--line-soft); margin-top: 12px; padding-top: 14px; }
+.live-now-head { display: flex; align-items: center; gap: 10px; font-size: 14px; flex-wrap: wrap; }
+.pulse { width: 9px; height: 9px; border-radius: 50%; background: var(--amber); box-shadow: 0 0 0 0 rgba(255,176,0,.6); animation: pulse 1.4s infinite; }
+@keyframes pulse { 70% { box-shadow: 0 0 0 9px rgba(255,176,0,0); } 100% { box-shadow: 0 0 0 0 rgba(255,176,0,0); } }
+.live-kv { margin: 12px 0 0; grid-template-columns: 110px 1fr; }
+.live-prompt { margin: 10px 0 0; max-height: 180px; overflow: auto; }
+.feed-list { max-height: 72vh; overflow: auto; }
+.feed { border-bottom: 1px solid var(--line-soft); animation: rise 0.35s both; }
+.feed.fail { background: linear-gradient(90deg, rgba(255,90,60,.07), transparent 40%); }
+.feed-head { all: unset; box-sizing: border-box; cursor: pointer; display: flex; align-items: center; gap: 10px; width: 100%; padding: 10px 14px 4px; font-size: 12.5px; }
+.feed-head:focus-visible { outline: 1px solid var(--amber); }
+.feed-snip { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--ink-3); }
+.feed-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; padding: 4px 14px 6px; }
+.feed-grid .lbl { font-size: 10.5px; text-transform: uppercase; letter-spacing: 1.1px; color: var(--ink-3); margin: 4px 0; }
+.feed-grid pre { margin: 0; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; word-break: break-word; background: var(--bg-2); border: 1px solid var(--line-soft); padding: 8px 10px; max-height: 340px; overflow: auto; }
+.feed-grid pre.clamp { max-height: 4.6em; overflow: hidden; }
+.feed-foot { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 2px 14px 10px; }
+.chip { font-family: var(--mono); font-size: 10.5px; padding: 2px 6px; border: 1px solid var(--line); color: var(--ink-2); }
+.chip.fail { border-color: var(--fail); color: var(--fail); }
+.chip.pass { border-color: var(--pass); color: var(--pass); }
+.chip.inc { border-color: var(--inc); color: var(--inc); }
+@media (max-width: 900px) { .feed-grid { grid-template-columns: 1fr; } }

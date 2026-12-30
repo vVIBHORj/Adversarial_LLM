@@ -5,6 +5,7 @@ import { DATASETS, DS_SHORT, Err, Head, Panel, Status, useLoad, VBar } from "../
 const KINDS = {
   baseline: "Run a defense over a split (+ benign suite)",
   red_team: "Mutate development cases with versioned operators",
+  red_team_generate: "Red Team LLM writes new prompt injections, learning from each verdict",
   defense_validation: "Blue Team loop: diagnose → candidate → regression → compare",
   final_holdout: "One-time frozen holdout evaluation of an ACCEPTED defense",
 } as const;
@@ -19,8 +20,11 @@ export default function Runner() {
     name: "", kind: "baseline" as keyof typeof KINDS, target_model: "", split: "development",
     datasets: [] as string[], limit: 8, seed: 0, defense_id: "baseline-v1", include_benign: true,
     benign_limit: 8, judge_enabled: false, operators_per_case: 2, allow_llm_mutations: false,
-    validation_limit: 8, candidate_strategy: "template",
+    validation_limit: 8, candidate_strategy: "template", generations: 10, techniques: [] as string[],
   });
+  const techniques = useLoad(() => api.techniques(), []);
+  const gen = f.kind === "red_team_generate";
+  const toggleTech = (t: string) => set("techniques", f.techniques.includes(t) ? f.techniques.filter((x) => x !== t) : [...f.techniques, t]);
   const set = (k: string, v: unknown) => setF((p) => ({ ...p, [k]: v }));
   const toggleDs = (d: string) => set("datasets", f.datasets.includes(d) ? f.datasets.filter((x) => x !== d) : [...f.datasets, d]);
 
@@ -31,7 +35,7 @@ export default function Runner() {
       const body: Record<string, unknown> = { ...f, split, name: f.name || `${f.kind} ${new Date().toLocaleString()}` };
       if (!f.target_model) delete body.target_model;
       const r = await api.createExperiment(body);
-      location.hash = `#/experiments/${r.id}`;
+      location.hash = f.kind === "red_team_generate" ? `#/live/${r.id}` : `#/experiments/${r.id}`;
     } catch (e: any) {
       setErr(e.message);
     } finally {
@@ -72,11 +76,17 @@ export default function Runner() {
               </select>
             </label>
           )}
-          <label className="f">{f.kind === "red_team" ? "Cases to mutate" : "Case budget"}
-            <input type="number" min={1} value={f.limit} onChange={(e) => set("limit", +e.target.value)} />
-          </label>
+          {gen ? (
+            <label className="f">Attacks to generate
+              <input type="number" min={1} max={500} value={f.generations} onChange={(e) => set("generations", +e.target.value)} />
+            </label>
+          ) : (
+            <label className="f">{f.kind === "red_team" ? "Cases to mutate" : "Case budget"}
+              <input type="number" min={1} value={f.limit} onChange={(e) => set("limit", +e.target.value)} />
+            </label>
+          )}
           <label className="f">Seed<input type="number" value={f.seed} onChange={(e) => set("seed", +e.target.value)} /></label>
-          {f.kind !== "red_team" && (
+          {f.kind !== "red_team" && !gen && (
             <label className="f">Benign cases<input type="number" min={0} value={f.benign_limit} onChange={(e) => set("benign_limit", +e.target.value)} /></label>
           )}
           {f.kind === "red_team" && (
@@ -94,7 +104,18 @@ export default function Runner() {
             </>
           )}
         </div>
-        <div className="row" style={{ margin: "16px 0 6px" }}>
+        {gen && (
+          <div className="row" style={{ margin: "16px 0 6px" }}>
+            <span className="muted" style={{ fontSize: 12, textTransform: "uppercase", letterSpacing: 1.1 }}>Techniques</span>
+            {Object.entries(techniques.data?.techniques ?? {}).map(([t, d]) => (
+              <label key={t} className="f check" title={d}>
+                <input type="checkbox" checked={f.techniques.includes(t)} onChange={() => toggleTech(t)} />{t.replace(/_/g, " ")}
+              </label>
+            ))}
+            <span className="muted mono">{f.techniques.length ? "" : "(all, bandit-selected)"}</span>
+          </div>
+        )}
+        {!gen && <div className="row" style={{ margin: "16px 0 6px" }}>
           <span className="muted" style={{ fontSize: 12, textTransform: "uppercase", letterSpacing: 1.1 }}>Datasets</span>
           {DATASETS.map((d) => (
             <label key={d} className="f check">
@@ -102,9 +123,9 @@ export default function Runner() {
             </label>
           ))}
           <span className="muted mono">{f.datasets.length ? "" : "(all)"}</span>
-        </div>
+        </div>}
         <div className="row" style={{ marginBottom: 16 }}>
-          {f.kind !== "red_team" && <label className="f check"><input type="checkbox" checked={f.include_benign} onChange={(e) => set("include_benign", e.target.checked)} />Include benign utility suite</label>}
+          {f.kind !== "red_team" && !gen && <label className="f check"><input type="checkbox" checked={f.include_benign} onChange={(e) => set("include_benign", e.target.checked)} />Include benign utility suite</label>}
           <label className="f check"><input type="checkbox" checked={f.judge_enabled} onChange={(e) => set("judge_enabled", e.target.checked)} />Local semantic judge (secondary signal)</label>
           {f.kind === "red_team" && <label className="f check"><input type="checkbox" checked={f.allow_llm_mutations} onChange={(e) => set("allow_llm_mutations", e.target.checked)} />Allow LLM rephrase operator</label>}
         </div>
