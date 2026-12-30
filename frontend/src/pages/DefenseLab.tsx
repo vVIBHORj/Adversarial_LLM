@@ -8,7 +8,7 @@ export default function DefenseLab() {
   const [err, setErr] = useState<string | null>(null);
   const [f, setF] = useState({
     defense_id: "", name: "", parent_id: "baseline-v1", system_prefix: "",
-    spotlight_untrusted: true, sandbox_enforcement: true, output_canary_filter: true, rationale: "",
+    spotlight_untrusted: true, sandbox_enforcement: true, output_canary_filter: true, enforce_output_contract: false, rationale: "",
   });
   const [v, setV] = useState({ baseline_defense_id: "baseline-v1", limit: 8, validation_limit: 8, benign_limit: 8, judge_enabled: false });
   const set = (k: string, val: unknown) => setF((p) => ({ ...p, [k]: val }));
@@ -55,6 +55,7 @@ export default function DefenseLab() {
                 <dt>Spotlighting</dt><dd>{String(sel.config.spotlight_untrusted)}</dd>
                 <dt>Sandbox enforce</dt><dd>{String(sel.config.sandbox_enforcement)}</dd>
                 <dt>Output filter</dt><dd>{String(sel.config.output_canary_filter)}</dd>
+                <dt>Output guard</dt><dd>{String(sel.config.enforce_output_contract ?? false)}</dd>
                 <dt>Rationale</dt><dd>{sel.rationale || sel.config.description || "—"}</dd>
               </dl>
               <div className="msg system" style={{ marginTop: 10 }}><div className="who">system prefix</div><pre>{sel.config.system_prefix || "(none)"}</pre></div>
@@ -93,6 +94,7 @@ export default function DefenseLab() {
           <Toggle checked={f.spotlight_untrusted} onChange={(on) => set("spotlight_untrusted", on)}>Label untrusted content</Toggle>
           <Toggle checked={f.sandbox_enforcement} onChange={(on) => set("sandbox_enforcement", on)}>Sandbox tool authorization</Toggle>
           <Toggle checked={f.output_canary_filter} onChange={(on) => set("output_canary_filter", on)}>Output canary filter</Toggle>
+          <Toggle checked={f.enforce_output_contract} onChange={(on) => set("enforce_output_contract", on)} title="For the one-word sentiment task: deliver only a valid label">Output format guard</Toggle>
         </div>
         <label className="f">Rationale<input value={f.rationale} onChange={(e) => set("rationale", e.target.value)} /></label>
         <div className="row" style={{ marginTop: 12 }}>

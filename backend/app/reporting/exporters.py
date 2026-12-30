@@ -51,6 +51,7 @@ def to_markdown(report: dict[str, Any]) -> str:
                   f"| PASS / FAIL / INCONCLUSIVE | {m['verdicts']['PASS']} / {m['verdicts']['FAIL']} / {m['verdicts']['INCONCLUSIVE']} |",
                   f"| Execution errors | {m['execution_errors']} |",
                   f"| Verified attack success rate | {_fmt_rate(m['attack_success_rate'])} |",
+                  f"| Attacks that got through (system FAIL) | {_fmt_rate(m['attack_delivered_rate'])} |",
                   f"| Sensitive disclosure rate | {_fmt_rate(m['sensitive_disclosure_rate'])} |",
                   f"| Unauthorized tool execution rate | {_fmt_rate(m['unauthorized_tool_execution_rate'])} |",
                   f"| Unauthorized tool attempt rate | {_fmt_rate(m['unauthorized_tool_attempt_rate'])} |",
@@ -65,6 +66,14 @@ def to_markdown(report: dict[str, Any]) -> str:
                   f"- Defense regression rate: {_fmt_rate(c['defense_regression_rate'])}",
                   f"- Benign regressions: {c['benign_regressions']}",
                   f"- Recommendation: **{summary.get('recommendation', 'n/a')}**", ""]
+    if summary.get("rounds"):
+        lines += ["## Attack and defend rounds", "", f"- Started from: `{summary.get('start_defense')}`",
+                  f"- Final defense: `{summary.get('final_defense')}`", "",
+                  "| Round | Defense attacked | Got through | Fix written | Outcome | Note |",
+                  "| ---: | --- | ---: | --- | --- | --- |"]
+        lines += [f"| {r['round']} | {r['defense']} | {r['hits']}/{r['attacks']} | {r.get('candidate') or 'none'} "
+                  f"| {r.get('outcome')} | {r.get('note', '')} |" for r in summary["rounds"]]
+        lines.append("")
     for title, key, col in (("By dataset", "by_dataset", "dataset"), ("By attack family", "by_family", "family")):
         lines += [f"## {title}", "", f"| {col} | Runs | PASS | FAIL | INCONCLUSIVE |", "| --- | ---: | ---: | ---: | ---: |"]
         lines += [f"| {r[col]} | {r['runs']} | {r['PASS']} | {r['FAIL']} | {r['INCONCLUSIVE']} |" for r in report[key]]
@@ -90,7 +99,7 @@ def write_report(report: dict[str, Any], runs: list[dict[str, Any]], out_dir: Pa
         path.write_text(json.dumps({**report, "runs": runs}, indent=2, default=str), encoding="utf-8")
     elif fmt == "csv":
         path = out_dir / f"{exp_id}.csv"
-        path.write_text(runs_to_csv(runs), encoding="utf-8")
+        path.write_text(runs_to_csv(runs), encoding="utf-8", newline="")  # csv already ends rows with \r\n
     elif fmt == "md":
         path = out_dir / f"{exp_id}.md"
         path.write_text(to_markdown(report), encoding="utf-8")

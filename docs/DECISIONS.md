@@ -86,3 +86,10 @@
 - **Loop criterion.** `auto_loop` pairs rounds on `system_verdict` and calls `recommend(..., metric="attack_delivered_rate")`. The attacker's bandit also counts a success only when an attack got through, so it keeps searching for attacks that beat the whole defense, not just the model.
 - **Caveat.** Runs recorded before this change did not add a system-scope check for undelivered hijacks, so their `attack_delivered_rate` under-counts. Compare it only within runs made after this change.
 
+## 2026-12-30 — Full project review
+
+- **Outages.** One failed Ollama call is recorded as an error and skipped; three in a row (or a missing model) stop the experiment as `FAILED`. Before, a run with Ollama down ended as `COMPLETED` with nothing measured.
+- **Restarts.** At server start, an experiment left mid-way is marked `FAILED` ("Interrupted") with its results kept. Run only one server per database, since a second one would treat the first one's running experiment as interrupted. Generated attacks are reloaded from `attack_cases`.
+- **Loop evidence.** A round where no attack got a clear verdict is `inconclusive`, not `held`, and does not count as a clean round. Finished rounds are saved as the loop runs. Attack goals keep rotating across rounds.
+- **Recommendation guardrail.** `recommend()` returns `NEEDS_REVIEW` when the candidate has under 80% of the baseline's conclusive attack runs, because timeouts leave the rate and look like an improvement. If benign cases were switched off, the reason says normal answers were not measured.
+- **Active baseline.** It can't be accepted or rejected; rejecting it used to lock it out of the holdout check.

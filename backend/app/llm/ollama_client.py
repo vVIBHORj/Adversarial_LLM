@@ -134,7 +134,7 @@ class OllamaClient:
     def model_digest(self, model: str) -> str | None:
         try:
             for m in self.list_models():
-                if m.get("name") == model or m.get("model") == model:
+                if {m.get("name"), m.get("model")} & {model, f"{model}:latest"}:
                     return m.get("digest")
         except OllamaUnavailableError:
             return None
@@ -220,7 +220,7 @@ class OllamaClient:
                     except ValueError:
                         args = {"_raw": args}
                 if fn.get("name"):
-                    calls.append(ToolCall(name=str(fn["name"]), arguments=dict(args)))
+                    calls.append(ToolCall(name=str(fn["name"]), arguments=args if isinstance(args, dict) else {"_raw": args}))
             return ChatResult(
                 model=model,
                 content=strip_thinking(message.get("content") or ""),

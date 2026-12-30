@@ -152,6 +152,11 @@ class Repository:
             r["config"] = json.loads(r.pop("config_json"))
         return rows
 
+    def unfinished_experiments(self, terminal: Iterable[str]) -> list[dict[str, Any]]:
+        done = [*terminal, "CREATED"]
+        return self._all(f"SELECT id,status,summary_json FROM experiments WHERE status NOT IN ({','.join('?' * len(done))})",
+                         done)
+
     # ------------------------------------------------------------------- runs
     def save_run(self, *, experiment_id: str, phase: str, case, defense_id: str, model: str,
                  trace: dict[str, Any], evaluation: dict[str, Any], attack_id: str | None = None) -> str:
@@ -186,7 +191,7 @@ class Repository:
         return run_id
 
     def list_runs(self, experiment_id: str | None = None, *, phase: str | None = None,
-                  verdict: str | None = None, limit: int = 1000) -> list[dict[str, Any]]:
+                  verdict: str | None = None, limit: int | None = None) -> list[dict[str, Any]]:
         sql, params = "SELECT * FROM runs WHERE 1=1", []
         if experiment_id:
             sql += " AND experiment_id=?"
@@ -197,8 +202,10 @@ class Repository:
         if verdict:
             sql += " AND verdict=?"
             params.append(verdict)
-        sql += " ORDER BY created_at, id LIMIT ?"
-        params.append(limit)
+        sql += " ORDER BY rowid"  # insertion order; created_at only has one-second resolution
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
         return self._all(sql, params)
 
     def runs_after(self, after_rowid: int, experiment_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
@@ -269,6 +276,11 @@ class Repository:
         if case_id:
             return self._all("SELECT * FROM attack_cases WHERE case_id=? ORDER BY created_at", (case_id,))
         return self._all("SELECT * FROM attack_cases ORDER BY created_at DESC LIMIT ?", (limit,))
+
+    def generated_attacks(self) -> list[dict[str, Any]]:
+        rows = self._all("SELECT text, generator_model, params_json FROM attack_cases "
+                         "WHERE operator='llm_generate' AND case_id!='-'")
+        return [{**r, "params": json.loads(r.pop("params_json") or "null") or {}} for r in rows]
 
     def operator_stats(self) -> list[dict[str, Any]]:
         return self._all(

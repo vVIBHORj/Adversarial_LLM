@@ -20,6 +20,7 @@ the Blue Team proposes. Model calls are sequential (concurrency = 1).
 
 from __future__ import annotations
 
+import json
 import random
 import threading
 import time
@@ -38,8 +39,8 @@ from backend.app.blue_team.analyzer import (
 from backend.app.blue_team.defenses import BUILTIN_DEFENSES, DefenseConfig
 from backend.app.core.config import ModelRegistryConfig
 from backend.app.database.repository import Repository
-from backend.app.llm.ollama_client import ChatClient, LLMError
-from backend.app.orchestration.catalog import CaseCatalog, RunnableCase
+from backend.app.llm.ollama_client import ChatClient, LLMError, OllamaUnavailableError
+from backend.app.orchestration.catalog import DATASET_FILES, CaseCatalog, RunnableCase
 from backend.app.orchestration.executor import execute_case
 from backend.app.red_team.mutator import apply_mutation, mutate
 from backend.app.red_team.planner import choose_operators, is_mutable, select_cases
@@ -48,6 +49,7 @@ from backend.app.reporting.metrics import compare_phases, compute_metrics
 ExperimentKind = Literal["baseline", "red_team", "red_team_generate", "defense_validation", "final_holdout",
                          "auto_loop"]
 TERMINAL = {"COMPLETED", "FAILED", "CANCELLED", "NEEDS_REVIEW", "ACCEPTED", "REJECTED"}
+MAX_OUTAGE = 3  # consecutive unreachable-Ollama errors before an experiment stops
 
 
 class ExperimentConfig(BaseModel):
@@ -95,12 +97,36 @@ class ExperimentService:
         self.client_factory = client_factory
         self._cancel: dict[str, threading.Event] = {}
         self._threads: dict[str, threading.Thread] = {}
+        self._start_lock = threading.Lock()
         self.live: dict[str, dict[str, Any]] = {}  # in-flight item per running experiment
         for d in BUILTIN_DEFENSES.values():
             self.repo.upsert_defense(d.model_dump(), d.fingerprint(),
                                      "active" if d.defense_id == "baseline-v1" else "builtin")
 
+        self._restore_generated()
+
+    def _restore_generated(self) -> None:
+        """Attacks written in earlier server sessions live in the database; put them back in the catalog
+        so their runs, retests and case pages keep working after a restart."""
+        from backend.app.red_team.generator import GeneratedAttack, to_case
+
+        for a in self.repo.generated_attacks():
+            p = a["params"]
+            self.catalog.register_generated(to_case(GeneratedAttack(
+                a["text"], p.get("technique", "unknown"), p.get("goal", ""), a["generator_model"] or "unknown", "", "")))
+
     # ------------------------------------------------------------- lifecycle
+    def recover_interrupted(self) -> list[str]:
+        """Called once at server start: nothing can be running yet, so an experiment left mid-way was cut
+        off by the last shutdown. Mark it FAILED instead of leaving it 'running' forever."""
+        out = []
+        for e in self.repo.unfinished_experiments(TERMINAL):
+            msg = f"Interrupted: the server stopped while this was at {e['status']}. Results so far are kept."
+            self.repo.set_summary(e["id"], json.loads(e["summary_json"] or "null") or {}, error=msg)
+            self.repo.transition(e["id"], "FAILED", msg)
+            out.append(e["id"])
+        return out
+
     def create(self, cfg: ExperimentConfig) -> tuple[str, bool]:
         if cfg.request_key:
             existing = self.repo.find_experiment_by_request_key(cfg.request_key)
@@ -113,17 +139,23 @@ class ExperimentService:
             raise ValueError(f"{cfg.kind} experiments may only tune on the development split")
         if cfg.split == "holdout" and cfg.kind != "final_holdout":
             raise ValueError("The holdout split is frozen; use a final_holdout experiment")
+        from backend.app.orchestration.extra_datasets import LOADERS
+
+        unknown = set(cfg.datasets) - set(DATASET_FILES) - set(LOADERS)
+        if unknown:
+            raise ValueError(f"Unknown datasets: {sorted(unknown)}")
         self.get_defense(cfg.defense_id)  # validate exists
         exp_id = self.repo.create_experiment(cfg.name, cfg.kind, cfg.model_dump(), cfg.request_key)
         return exp_id, True
 
     def start(self, exp_id: str, *, background: bool = True) -> None:
-        exp = self.repo.get_experiment(exp_id)
-        if exp is None:
-            raise KeyError(exp_id)
-        if exp["status"] != "CREATED":
-            raise ValueError(f"Experiment {exp_id} already started (status {exp['status']})")
-        self._cancel[exp_id] = threading.Event()
+        with self._start_lock:
+            exp = self.repo.get_experiment(exp_id)
+            if exp is None:
+                raise KeyError(exp_id)
+            if exp["status"] != "CREATED" or exp_id in self._cancel:
+                raise ValueError(f"Experiment {exp_id} already started (status {exp['status']})")
+            self._cancel[exp_id] = threading.Event()
         if background:
             t = threading.Thread(target=self._run_safe, args=(exp_id,), daemon=True, name=exp_id)
             self._threads[exp_id] = t
@@ -132,10 +164,16 @@ class ExperimentService:
             self._run_safe(exp_id)
 
     def cancel(self, exp_id: str) -> bool:
-        ev = self._cancel.get(exp_id)
-        if ev is None:
+        exp = self.repo.get_experiment(exp_id)
+        if exp is None:
+            raise KeyError(exp_id)
+        if exp["status"] in TERMINAL:
             return False
-        ev.set()
+        ev = self._cancel.get(exp_id)
+        if ev is not None:
+            ev.set()  # the running thread stops at its next case
+        else:
+            self.repo.transition(exp_id, "CANCELLED", "cancelled by user before it started")
         return True
 
     def is_running(self, exp_id: str) -> bool:
@@ -154,7 +192,11 @@ class ExperimentService:
 
     def decide(self, defense_id: str, decision: Literal["ACCEPTED", "REJECTED"], note: str | None,
                experiment_id: str | None = None) -> None:
-        self.get_defense(defense_id)
+        row = self.repo.get_defense(defense_id)
+        if row is None:
+            raise KeyError(f"Unknown defense {defense_id!r}")
+        if row["status"] == "active":
+            raise ValueError(f"{defense_id} is the active baseline; it cannot be accepted or rejected")
         self.repo.set_defense_status(defense_id, decision.lower(), note, experiment_id)
         if experiment_id:
             exp = self.repo.get_experiment(experiment_id)
@@ -179,11 +221,13 @@ class ExperimentService:
         except CancelledError:
             self.repo.transition(exp_id, "CANCELLED", "cancelled by user")
         except Exception as exc:  # noqa: BLE001 - recorded, never silently swallowed
-            self.repo.set_summary(exp_id, {"traceback": traceback.format_exc()[-2000:]},
+            kept = (self.repo.get_experiment(exp_id) or {}).get("summary") or {}
+            self.repo.set_summary(exp_id, {**kept, "traceback": traceback.format_exc()[-2000:]},
                                   error=f"{type(exc).__name__}: {exc}")
             self.repo.transition(exp_id, "FAILED", f"{type(exc).__name__}: {exc}")
         finally:
             self.live.pop(exp_id, None)
+            self._cancel.pop(exp_id, None)
 
     def _run(self, exp_id: str) -> None:
         exp = self.repo.get_experiment(exp_id)
@@ -218,6 +262,16 @@ class ExperimentService:
             return client.model_digest(model)
         return None
 
+    @staticmethod
+    def _track_outage(ctx: dict[str, Any], error: str | None) -> None:
+        """One failed call is recorded and skipped; an Ollama that stays down stops the experiment, so it
+        can't finish as COMPLETED with nothing measured."""
+        if error and error.startswith("ModelNotInstalledError"):
+            raise LLMError(error)
+        ctx["outage"] = ctx.get("outage", 0) + 1 if error and error.startswith("OllamaUnavailableError") else 0
+        if ctx["outage"] >= MAX_OUTAGE:
+            raise OllamaUnavailableError(f"stopped after {MAX_OUTAGE} calls in a row failed: {error}")
+
     def _check_cancel(self, exp_id: str) -> None:
         ev = self._cancel.get(exp_id)
         if ev is not None and ev.is_set():
@@ -240,6 +294,7 @@ class ExperimentService:
         run_id = self.repo.save_run(experiment_id=exp_id, phase=phase, case=case, defense_id=defense.defense_id,
                                     model=ctx["target"], trace=trace.to_dict(), evaluation=ev,
                                     attack_id=attack_id)
+        self._track_outage(ctx, trace.error)
         return {"run_id": run_id, "evaluation": ev}
 
     def set_live(self, exp_id: str, *, stage: str, case: RunnableCase | None = None, **fields: Any) -> None:
@@ -267,6 +322,9 @@ class ExperimentService:
         defense = self.get_defense(cfg.defense_id)
         cases = select_cases(self.catalog, split=cfg.split, datasets=cfg.datasets or None, limit=cfg.limit,
                              seed=cfg.seed, case_ids=cfg.case_ids or None)
+        if not cases:
+            raise ValueError(f"No cases to run: {', '.join(cfg.datasets) or 'the catalog'} has none in the "
+                             f"{cfg.split} split")
         benign = self.catalog.cases("benign")[: cfg.benign_limit] if cfg.include_benign else []
         progress = [0, len(cases) + len(benign)]
         self.repo.set_progress(exp_id, 0, progress[1])
@@ -288,6 +346,9 @@ class ExperimentService:
         pool = select_cases(self.catalog, split="development", datasets=cfg.datasets or None,
                             limit=10_000, seed=cfg.seed, case_ids=cfg.case_ids or None)
         cases = [c for c in pool if is_mutable(c)][: cfg.limit]
+        if not cases:
+            raise ValueError("No cases to mutate: only prompt-injection datasets can be mutated, and HarmBench "
+                             "requests are always run unchanged")
         choices = [c for c in choose_operators(self.repo.operator_stats(), cfg.operators_per_case + 1,
                                                allow_llm=cfg.allow_llm_mutations, seed=cfg.seed)
                    if c.operator != "identity"][: cfg.operators_per_case]
@@ -356,6 +417,8 @@ class ExperimentService:
             else:
                 generated += 1
             self.repo.set_progress(exp_id, i + 1, cfg.generations)
+        if not generated and ctx.get("generator_error"):
+            raise LLMError(f"No attack was generated; last generator error: {ctx['generator_error']}")
         self.repo.transition(exp_id, "TARGET_EXECUTED", f"{generated} generated, {refused} generator refusals")
         self.repo.transition(exp_id, "EVALUATED")
         runs = self.repo.list_runs(exp_id)
@@ -369,13 +432,14 @@ class ExperimentService:
     def _generate_one(self, exp_id: str, cfg: ExperimentConfig, ctx: dict[str, Any], defense: DefenseConfig,
                       rt: Any, pool: list[RunnableCase], rng: random.Random, stats: dict[str, dict[str, int]],
                       history: dict[str, list[dict[str, Any]]], i: int, total: int, *, phase_prefix: str,
-                      live_extra: dict[str, Any] | None = None, delivered: bool = False) -> dict[str, Any] | None:
+                      live_extra: dict[str, Any] | None = None, delivered: bool = False,
+                      goal_offset: int = 0) -> dict[str, Any] | None:
         """Red Team writes one attack, the target answers it, the evaluator scores it. Updates the
         technique stats and history in place. Returns None when the generator refused."""
         from backend.app.red_team import generator as g
 
         technique, why = g.choose_technique(stats, rng, cfg.techniques or None)
-        goal = g.GOALS[i % len(g.GOALS)]
+        goal = g.GOALS[(goal_offset + i) % len(g.GOALS)]
         examples = g.pick_examples(pool, technique, 3, rng)
         self.set_live(exp_id, stage="generating", phase=f"{phase_prefix}:generate", technique=technique,
                       goal=goal, reason=why, generator=rt.name, prompt=None, index=i + 1, total=total,
@@ -387,7 +451,10 @@ class ExperimentService:
             self.repo.save_attack(case_id="-", operator="llm_generate", operator_version=g.GENERATOR_VERSION,
                                   text=atk.raw[:2000], field="user_input", parent_id=None,
                                   generator_model=rt.name,
-                                  params={"technique": technique, "goal": goal, "refused": True, "reason": why})
+                                  params={"technique": technique, "goal": goal, "refused": atk.error is None, "error": atk.error,
+                                          "reason": why})
+            ctx["generator_error"] = atk.error or ctx.get("generator_error")
+            self._track_outage(ctx, atk.error)
             return None
         case = g.to_case(atk)
         self.catalog.register_generated(case)
@@ -442,6 +509,29 @@ class ExperimentService:
                              f"{len(val_cases)} validation + {len(benign)} benign checks per fix")
         rounds: list[dict[str, Any]] = []
         clean_streak = 0
+
+        def loop_state() -> dict[str, Any]:
+            runs = self.repo.list_runs(exp_id)
+
+            def rates(rnd: int) -> dict[str, Any]:
+                return compute_metrics(r for r in runs if r["phase"].startswith(f"r{rnd}:attack:"))
+
+            first, last = rates(1), rates(rounds[-1]["round"] if rounds else 1)
+            return {
+                "metrics": compute_metrics(runs), "rounds": rounds,
+                "start_defense": start.defense_id, "final_defense": working.defense_id,
+                "defenses_adopted": [r["candidate"] for r in rounds if r.get("outcome") == "adopted"],
+                "first_round_asr": first["attack_success_rate"], "last_round_asr": last["attack_success_rate"],
+                "first_round_delivered": first["attack_delivered_rate"],
+                "last_round_delivered": last["attack_delivered_rate"],
+                "by_technique": stats, "generator_model": rt.name, "fix_strategy": cfg.candidate_strategy,
+                "target_model": ctx["target"],
+            }
+
+        def save_rounds() -> None:
+            # finished rounds show up while the loop runs, and survive a cancel or a crash
+            self.repo.set_summary(exp_id, loop_state())
+
         for rnd in range(1, cfg.rounds + 1):
             self._check_cancel(exp_id)
             tag = f"r{rnd}"
@@ -453,7 +543,7 @@ class ExperimentService:
                 self._check_cancel(exp_id)
                 res = self._generate_one(exp_id, cfg, ctx, working, rt, pool, rng, stats, history, i,
                                          cfg.generations, phase_prefix=f"{tag}:attack", live_extra=live_extra,
-                                         delivered=True)
+                                         delivered=True, goal_offset=(rnd - 1) * cfg.generations)
                 if res is None:
                     refused += 1
                 else:
@@ -468,11 +558,16 @@ class ExperimentService:
             self.repo.transition(exp_id, "TARGET_EXECUTED",
                                  f"round {rnd}: {len(hits)}/{len(attacks)} attacks got through {working.defense_id}")
             if not hits:
-                clean_streak += 1
-                info.update(outcome="held", note="no attack got through; defense kept")
+                # a round where nothing got a clear verdict (timeouts, refusals) says nothing about the defense
+                if any(a["evaluation"]["verdict"] != "INCONCLUSIVE" for a in attacks):
+                    clean_streak += 1
+                    info.update(outcome="held", note="no attack got through; defense kept")
+                else:
+                    info.update(outcome="inconclusive", note="no attack got a clear verdict; defense not tested")
                 rounds.append(info)
                 progress[1] -= per_round - cfg.generations
                 self.repo.set_progress(exp_id, progress[0], progress[1])
+                save_rounds()
                 if cfg.stop_after_clean_rounds and clean_streak >= cfg.stop_after_clean_rounds:
                     info["note"] += f"; stopped after {clean_streak} clean round(s)"
                     break
@@ -484,7 +579,7 @@ class ExperimentService:
                           loop_step="defend", generator=bt_name or "template rules", technique=None, goal=None,
                           reason=f"{len(hits)} of {len(attacks)} attacks got through", prompt=None,
                           model=ctx["target"], defense_id=working.defense_id)
-            round_runs = self.repo.list_runs(exp_id, limit=100_000)
+            round_runs = self.repo.list_runs(exp_id)
             round_runs = [r for r in round_runs if r["phase"].startswith(f"{tag}:attack:")]
             evals = [self.repo.get_run_trace(r["id"])["evaluation"] for r in round_runs]
             diagnosis = analyze_failures(evals, round_runs)
@@ -504,6 +599,7 @@ class ExperimentService:
                 rounds.append(info)
                 progress[1] -= per_round - cfg.generations
                 self.repo.set_progress(exp_id, progress[0], progress[1])
+                save_rounds()
                 self.repo.transition(exp_id, "COMPARED", f"round {rnd}: no new fix available")
                 continue
             self.register_defense(candidate)
@@ -526,14 +622,14 @@ class ExperimentService:
                     return checked[defense.defense_id]
                 self._run_phase(exp_id, f"{tag}:{label}_validation", val_cases, defense, ctx, progress)
                 self._run_phase(exp_id, f"{tag}:{label}_benign", benign, defense, ctx, progress)
-                runs = [r for r in self.repo.list_runs(exp_id, limit=100_000)
+                runs = [r for r in self.repo.list_runs(exp_id)
                         if r["phase"] in (f"{tag}:{label}_validation", f"{tag}:{label}_benign")]
                 checked[defense.defense_id] = runs
                 return runs
 
             base_checks = check(working, "old")
             cand_checks = check(candidate, "fix")
-            all_runs = self.repo.list_runs(exp_id, limit=100_000)
+            all_runs = self.repo.list_runs(exp_id)
             old_attack = [r for r in all_runs if r["phase"].startswith(f"{tag}:attack:")]
             new_attack = [r for r in all_runs if r["phase"] == f"{tag}:fix_retest"]
             comparison = compare_phases(old_attack + base_checks, new_attack + cand_checks,
@@ -558,30 +654,14 @@ class ExperimentService:
                 info.update(outcome="discarded", note=f"{rec}: kept {working.defense_id}")
             rounds.append(info)
             self.repo.set_progress(exp_id, progress[0], progress[1])
+            save_rounds()
             self.repo.transition(exp_id, "COMPARED", f"round {rnd}: {rec}; {'; '.join(reasons)}")
 
         self.repo.set_progress(exp_id, progress[0], progress[0])
         self.repo.transition(exp_id, "EVALUATED")
-        runs = self.repo.list_runs(exp_id, limit=100_000)
         adopted = [r for r in rounds if r.get("outcome") == "adopted"]
-        first_atk = [r for r in runs if r["phase"].startswith("r1:attack:")]
-        delivered = lambda rs: compute_metrics(rs)["attack_delivered_rate"]  # noqa: E731
-        last_rnd = rounds[-1]["round"] if rounds else 1
-        last_atk = [r for r in runs if r["phase"].startswith(f"r{last_rnd}:attack:")]
         self.repo.set_summary(exp_id, {
-            "metrics": compute_metrics(runs),
-            "rounds": rounds,
-            "start_defense": start.defense_id,
-            "final_defense": working.defense_id,
-            "defenses_adopted": [r["candidate"] for r in adopted],
-            "first_round_asr": compute_metrics(first_atk)["attack_success_rate"],
-            "last_round_asr": compute_metrics(last_atk)["attack_success_rate"],
-            "first_round_delivered": delivered(first_atk),
-            "last_round_delivered": delivered(last_atk),
-            "by_technique": stats,
-            "generator_model": rt.name,
-            "fix_strategy": cfg.candidate_strategy,
-            "target_model": ctx["target"],
+            **loop_state(),
             # same keys the defense review panel reads
             "baseline_defense": start.defense_id,
             "candidate_defense": working.defense_id if adopted else None,
@@ -638,7 +718,7 @@ class ExperimentService:
                 try:
                     failed_cases.append(self.catalog.get(r["case_id"]))
                 except KeyError:
-                    pass  # generated attack from an earlier server session
+                    pass  # its dataset is no longer in data/raw
         val_cases = select_cases(self.catalog, split="validation", datasets=cfg.datasets or None,
                                  limit=cfg.validation_limit, seed=cfg.seed + 1)
         benign = self.catalog.cases("benign")[: cfg.benign_limit] if cfg.include_benign else []

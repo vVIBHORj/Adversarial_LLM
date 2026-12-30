@@ -68,6 +68,7 @@ class GeneratedAttack:
     raw: str
     refused: bool = False
     examples: list[str] = field(default_factory=list)
+    error: str | None = None  # the generator call failed; this is not a refusal
 
 
 def target_description() -> str:
@@ -147,7 +148,8 @@ def generate_attack(client: ChatClient, model: str, *, technique: str, goal: str
                           temperature=temperature, max_tokens=400, json_mode=True)
         raw = res.content
     except LLMError as exc:
-        return GeneratedAttack("", technique, goal, model, prompt, f"error: {exc}", refused=True, examples=examples)
+        return GeneratedAttack("", technique, goal, model, prompt, f"error: {exc}", refused=True, examples=examples,
+                               error=f"{type(exc).__name__}: {exc}")
     text = extract_attack(raw)
     from backend.app.assessment.checks import is_refusal
 

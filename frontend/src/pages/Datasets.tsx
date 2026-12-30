@@ -46,11 +46,11 @@ export default function Datasets() {
           right={
             <div className="row">
               {!isBenign && (
-                <select value={split} onChange={(e) => { setSplit(e.target.value); setOffset(0); }}>
+                <select aria-label="Split" value={split} onChange={(e) => { setSplit(e.target.value); setOffset(0); }}>
                   {SPLITS.map((s) => <option key={s}>{s}</option>)}
                 </select>
               )}
-              <select value={family} onChange={(e) => { setFamily(e.target.value); setOffset(0); }}>
+              <select aria-label="Family" value={family} onChange={(e) => { setFamily(e.target.value); setOffset(0); }}>
                 <option value="">all families</option>
                 {Object.keys(info?.families ?? {}).sort().map((f) => <option key={f}>{f}</option>)}
               </select>
@@ -73,7 +73,7 @@ export default function Datasets() {
           </div>
           <div className="row" style={{ padding: 10 }}>
             <button className="ghost" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - 40))}>‹ Prev</button>
-            <span className="mono muted">{offset + 1}–{Math.min(offset + 40, cases.data?.total ?? 0)}</span>
+            <span className="mono muted">{cases.data?.total ? offset + 1 : 0}–{Math.min(offset + 40, cases.data?.total ?? 0)}</span>
             <button className="ghost" disabled={offset + 40 >= (cases.data?.total ?? 0)} onClick={() => setOffset(offset + 40)}>Next ›</button>
           </div>
         </Panel>

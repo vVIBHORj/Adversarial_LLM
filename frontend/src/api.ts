@@ -112,7 +112,11 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     let msg = `${res.status} ${res.statusText}`;
     try {
       const body = await res.json();
-      msg = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail ?? body);
+      const d = body.detail;
+      msg = typeof d === "string" ? d
+        // form validation errors: "limit: Input should be greater than or equal to 1"
+        : Array.isArray(d) ? d.map((x: any) => `${(x.loc ?? []).slice(1).join(".") || "request"}: ${x.msg}`).join("; ")
+        : JSON.stringify(d ?? body);
     } catch {
       /* keep status text */
     }

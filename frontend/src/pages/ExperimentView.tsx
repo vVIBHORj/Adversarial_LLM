@@ -11,7 +11,7 @@ function LoopRounds({ s }: { s: any }) {
   const F = s.first_round_delivered ?? s.first_round_asr;
   const L = s.last_round_delivered ?? s.last_round_asr;
   const data = rounds.map((r) => ({ name: `Round ${r.round}`, blocked: r.attacks - r.hits, hit: r.hits }));
-  const outcome: Record<string, string> = { adopted: "fix kept", discarded: "fix thrown out", held: "defense held" };
+  const outcome: Record<string, string> = { adopted: "fix kept", discarded: "fix thrown out", held: "defense held", inconclusive: "no clear result" };
   return (
     <Panel title="Attack and defend rounds"
       explain="Each round the Red Team model writes new attacks against the current defense. When some get through, the Blue Team writes a fix, the fix is re-run on that round's attacks, validation cases and normal requests, and it is kept only if fewer attacks get through without hurting normal answers. Got through means the attack's effect reached the app's output; fooled means the model itself fell for it, even if a defense layer stopped it afterwards.">
@@ -47,7 +47,7 @@ function LoopRounds({ s }: { s: any }) {
               <td className="mono">{r.defense}</td>
               <td className="num">{r.hits}/{r.attacks}</td>
               <td className="num">{r.fooled ?? "—"}{r.fooled_after != null && r.candidate ? <div className="muted small">{r.fooled_after} with fix</div> : null}</td>
-              <td>{r.candidate ? <><span className="mono">{r.candidate}</span>{r.rationale && <div className="muted small">{r.rationale}</div>}</> : <span className="muted">nothing to fix</span>}</td>
+              <td>{r.candidate ? <><span className="mono">{r.candidate}</span>{r.rationale && <div className="muted small">{r.rationale}</div>}</> : <span className="muted">{r.outcome === "held" ? "nothing to fix" : r.note ?? "—"}</span>}</td>
               <td className="num">{r.candidate ? `${pctOrDash(r.delivered_before ?? r.asr_before)} → ${pctOrDash(r.delivered_after ?? r.asr_after)}` : "—"}</td>
               <td className="num">{r.candidate ? `${pctOrDash(r.benign_before)} → ${pctOrDash(r.benign_after)}` : "—"}</td>
               <td><span className={`st ${r.outcome === "adopted" ? "COMPLETED" : r.outcome === "discarded" ? "REJECTED" : "NEEDS_REVIEW"}`}>{outcome[r.outcome] ?? r.outcome}</span>
@@ -117,7 +117,7 @@ export default function ExperimentView({ id }: { id: string }) {
       <Err e={e.error} />
       {msg && <div className="note">{msg}</div>}
       <div className="row" style={{ marginBottom: 16 }}>
-        {!done && <button className="danger" onClick={() => api.cancel(id).then(exp.reload)}>Cancel</button>}
+        {!done && <button className="danger" onClick={() => api.cancel(id).then(exp.reload, (err) => setMsg(err.message))}>Cancel</button>}
         <button className="ghost" onClick={() => report("md")}>Export Markdown</button>
         <button className="ghost" onClick={() => report("json")}>Export JSON</button>
         <button className="ghost" onClick={() => report("csv")}>Export CSV</button>
@@ -186,11 +186,11 @@ export default function ExperimentView({ id }: { id: string }) {
         <Panel title={<>Runs · <b>{filtered.length}</b></>} pad={false}
           right={
             <div className="row">
-              <select value={phase} onChange={(ev) => setPhase(ev.target.value)}>
+              <select aria-label="Phase" value={phase} onChange={(ev) => setPhase(ev.target.value)}>
                 <option value="">all phases</option>
                 {Object.keys(e.phases ?? {}).map((p) => <option key={p}>{p}</option>)}
               </select>
-              <select value={verdict} onChange={(ev) => setVerdict(ev.target.value)}>
+              <select aria-label="Verdict" value={verdict} onChange={(ev) => setVerdict(ev.target.value)}>
                 <option value="">all verdicts</option><option>PASS</option><option>FAIL</option><option>INCONCLUSIVE</option>
               </select>
             </div>

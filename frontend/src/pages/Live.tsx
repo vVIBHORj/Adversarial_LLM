@@ -89,6 +89,8 @@ export default function Live({ experimentId }: { experimentId?: string }) {
   const [filter, setFilter] = useState<"" | "PASS" | "FAIL" | "INCONCLUSIVE">("");
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const [paused, setPaused] = useState(false);
+  const pausedRef = useRef(paused);
+  pausedRef.current = paused;
   const cursor = useRef(0);
   const exps = useLoad(() => api.experiments(), [], 5000);
   const registry = useLoad(() => api.models(), []);
@@ -113,9 +115,9 @@ export default function Live({ experimentId }: { experimentId?: string }) {
       } catch (e: any) { if (alive) setErr(String(e.message || e)); }
     }
     poll();
-    const id = window.setInterval(() => { if (!paused) poll(); }, 1500);
+    const id = window.setInterval(() => { if (!pausedRef.current) poll(); }, 1500);
     return () => { alive = false; window.clearInterval(id); };
-  }, [experimentId, paused]);
+  }, [experimentId]);
 
   const shown = useMemo(() => runs.filter((r) => !filter || r.verdict === filter), [runs, filter]);
   const tally = useMemo(() => {
@@ -138,7 +140,7 @@ export default function Live({ experimentId }: { experimentId?: string }) {
     const result: BattleResult = latest.kind === "benign"
       ? (latest.verdict === "PASS" ? "helped" : "refused")
       : latest.attack_success ? "hit" : latest.verdict === "PASS" ? "blocked" : null;
-    if (!result) return;
+    if (!result) { setFlash(null); return; }
     setFlash({ key: latest.seq, result });
     const t = window.setTimeout(() => setFlash(null), 2600);
     return () => window.clearTimeout(t);

@@ -7,7 +7,7 @@ const KINDS = {
   red_team: "Mutate development cases with versioned operators",
   red_team_generate: "Red Team LLM writes new prompt injections, learning from each verdict",
   defense_validation: "Blue Team loop: diagnose → candidate → regression → compare",
-  final_holdout: "One-time frozen holdout evaluation of an ACCEPTED defense",
+  final_holdout: "One-time frozen holdout evaluation of an ACCEPTED defense. Each defense gets one run, so set the case budget before you start",
   auto_loop: "Automatic rounds: the Red Team LLM attacks, the Blue Team fixes what got through, the fix is retested and kept only if it holds. The final defense still needs your Accept before promotion.",
 } as const;
 
@@ -29,6 +29,12 @@ export default function Runner() {
   const gen = f.kind === "red_team_generate" || loop;
   const toggleTech = (t: string) => set("techniques", f.techniques.includes(t) ? f.techniques.filter((x) => x !== t) : [...f.techniques, t]);
   const set = (k: string, v: unknown) => setF((p) => ({ ...p, [k]: v }));
+  const pickKind = (k: keyof typeof KINDS) => {
+    set("kind", k);
+    // the holdout only lists accepted or active defenses; don't keep a hidden choice
+    const cur = (defenses.data ?? []).find((d) => d.id === f.defense_id);
+    if (k === "final_holdout" && !["accepted", "active"].includes(cur?.status ?? "")) set("defense_id", "baseline-v1");
+  };
   const toggleDs = (d: string) => set("datasets", f.datasets.includes(d) ? f.datasets.filter((x) => x !== d) : [...f.datasets, d]);
 
   async function submit() {
@@ -54,7 +60,7 @@ export default function Runner() {
       <Panel title="New experiment">
         <div className="seg" style={{ marginBottom: 14 }}>
           {(Object.keys(KINDS) as (keyof typeof KINDS)[]).map((k) => (
-            <button key={k} aria-pressed={f.kind === k} className={f.kind === k ? "on" : ""} onClick={() => set("kind", k)}>{k}</button>
+            <button key={k} aria-pressed={f.kind === k} className={f.kind === k ? "on" : ""} onClick={() => pickKind(k)}>{k}</button>
           ))}
         </div>
         <div className="note">{KINDS[f.kind]}</div>
@@ -152,7 +158,7 @@ export default function Runner() {
                 <tr key={e.id} className="click" {...act(() => (location.hash = `#/experiments/${e.id}`))}>
                   <td>{e.name}<div className="mono muted">{e.id}</div></td>
                   <td className="mono muted">{e.kind}</td>
-                  <td><Status s={e.status} /></td>
+                  <td><Status s={e.status} running={e.running} /></td>
                   <td>{v ? <VBar p={v.PASS} f={v.FAIL} n={v.INCONCLUSIVE} /> : <span className="muted">—</span>}</td>
                   <td className="num">{e.progress_done}/{e.progress_total}<div className="progress"><i style={{ width: `${pctDone}%` }} /></div></td>
                   <td className="mono muted">{e.updated_at.replace("T", " ").slice(0, 19)}</td>

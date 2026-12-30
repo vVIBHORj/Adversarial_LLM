@@ -162,7 +162,7 @@ flowchart LR
     CAT --> RUN["Experiments run offline"]
 ```
 
-1. **Core benchmarks.** Put the four files from the first rows of the table in `data/raw/` with the names shown. The inventory and sealed split manifests in `data/manifests/` pin their hashes; a changed file is rejected.
+1. **Core benchmarks.** Put the four files from the first rows of the table in `data/raw/` with the names shown. The inventory and sealed split manifests in `data/manifests/` pin their hashes; a changed file is rejected. Those manifests (`dataset_inventory.json`, `overlap_registry.json`, `splits_v1.json`) are not in Git, so a fresh clone also needs a copy of them from the original machine; without them no dataset loads.
 2. **Supplementary detection sets.** Install the fetch extras and run the script. It is the only code that uses the network:
 
    ```powershell
@@ -433,7 +433,8 @@ ollama pull qwen2.5:3b
 # 2. Build the dashboard once (served by the backend)
 .\scripts\build_frontend.ps1
 
-# 3. Start the backend (use -Port if 8000 is taken by another program)
+# 3. Start the backend (use -Port if 8000 is taken by another program;
+#    settings in an optional .env file, copied from .env.example, are read here)
 .\scripts\run_backend.ps1 -Port 8000
 ```
 

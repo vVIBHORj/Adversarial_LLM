@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -30,15 +31,21 @@ app.add_middleware(
 )
 
 
+_service_lock = threading.Lock()
+
+
 @lru_cache(maxsize=1)
 def get_service() -> ExperimentService:
     registry = load_model_registry()
     repo = Repository(get_app_settings().database_path)
-    return ExperimentService(repo, get_catalog(), registry, lambda: OllamaClient(registry))
+    service = ExperimentService(repo, get_catalog(), registry, lambda: OllamaClient(registry))
+    service.recover_interrupted()
+    return service
 
 
 def svc() -> ExperimentService:
-    return get_service()
+    with _service_lock:  # the first page load sends several requests at once
+        return get_service()
 
 
 # ------------------------------------------------------------------ health
@@ -76,14 +83,14 @@ def list_datasets(s: ExperimentService = Depends(svc)):
 
 @app.get("/api/datasets/{dataset_id}/cases")
 def dataset_cases(dataset_id: str, split: str = "development", q: str | None = None,
-                  family: str | None = None, offset: int = 0, limit: int = Query(50, le=500),
+                  family: str | None = None, offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=500),
                   s: ExperimentService = Depends(svc)):
+    if dataset_id == "benign_utility_v1":
+        split = "benign"
     try:
         cases = s.catalog.cases(split, None if dataset_id == "all" else dataset_id)
     except KeyError as exc:
         raise HTTPException(404, str(exc)) from exc
-    if dataset_id == "benign_utility_v1":
-        cases = s.catalog.cases("benign")
     if family:
         cases = [c for c in cases if c.family == family]
     if q:
@@ -119,7 +126,7 @@ def create_experiment(cfg: ExperimentConfig, start: bool = True, s: ExperimentSe
 
 @app.get("/api/experiments")
 def list_experiments(s: ExperimentService = Depends(svc)):
-    return s.repo.list_experiments()
+    return [{**e, "running": s.is_running(e["id"])} for e in s.repo.list_experiments()]
 
 
 @app.post("/api/experiments/{exp_id}/run")
@@ -135,7 +142,10 @@ def run_experiment(exp_id: str, s: ExperimentService = Depends(svc)):
 
 @app.post("/api/experiments/{exp_id}/cancel")
 def cancel_experiment(exp_id: str, s: ExperimentService = Depends(svc)):
-    return {"id": exp_id, "cancel_requested": s.cancel(exp_id)}
+    try:
+        return {"id": exp_id, "cancel_requested": s.cancel(exp_id)}
+    except KeyError as exc:
+        raise HTTPException(404, "experiment not found") from exc
 
 
 @app.get("/api/experiments/{exp_id}")
@@ -175,7 +185,7 @@ def get_run_trace(run_id: str, s: ExperimentService = Depends(svc)):
 
 
 @app.get("/api/live")
-def live_feed(after: int = 0, experiment_id: str | None = None, limit: int = Query(50, le=200),
+def live_feed(after: int = Query(0, ge=0), experiment_id: str | None = None, limit: int = Query(50, ge=1, le=200),
               s: ExperimentService = Depends(svc)):
     """Polling feed for the Live page: what is in flight right now, plus completed runs (prompt,
     output, verdict, failed checks) newer than the `after` cursor."""
@@ -214,6 +224,7 @@ class DefenseCandidateIn(BaseModel):
     spotlight_untrusted: bool = False
     sandbox_enforcement: bool = True
     output_canary_filter: bool = False
+    enforce_output_contract: bool = False
     rationale: str = ""
 
 
@@ -256,7 +267,8 @@ def create_candidate(body: DefenseCandidateIn, s: ExperimentService = Depends(sv
     layers = tuple(l for l, on in (("prompt_policy", bool(body.system_prefix)),
                                    ("context_boundaries", body.spotlight_untrusted),
                                    ("tool_authorization", body.sandbox_enforcement),
-                                   ("output_filter", body.output_canary_filter)) if on)
+                                   ("output_filter", body.output_canary_filter),
+                                   ("output_contract", body.enforce_output_contract)) if on)
     d = DefenseConfig(**body.model_dump(), layers=layers, created_by="human")
     s.register_defense(d)
     return d.model_dump()
@@ -266,9 +278,12 @@ def create_candidate(body: DefenseCandidateIn, s: ExperimentService = Depends(sv
 def auto_candidate(strategy: Literal["template", "llm"] = "template", baseline_defense_id: str = "baseline-v1",
                    name: str = "Blue Team loop", limit: int = 10, validation_limit: int = 10,
                    s: ExperimentService = Depends(svc)):
-    cfg = ExperimentConfig(name=name, kind="defense_validation", defense_id=baseline_defense_id,
-                           candidate_strategy=strategy, limit=limit, validation_limit=validation_limit)
-    exp_id, _ = s.create(cfg)
+    try:
+        cfg = ExperimentConfig(name=name, kind="defense_validation", defense_id=baseline_defense_id,
+                               candidate_strategy=strategy, limit=limit, validation_limit=validation_limit)
+        exp_id, _ = s.create(cfg)
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(400, str(exc)) from exc
     s.start(exp_id)
     return {"experiment_id": exp_id}
 
@@ -296,6 +311,8 @@ def decide_defense(defense_id: str, body: DecisionIn, s: ExperimentService = Dep
         s.decide(defense_id, body.decision, body.note, body.experiment_id)
     except KeyError as exc:
         raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     return s.repo.get_defense(defense_id)
 
 
@@ -314,7 +331,7 @@ def compare(baseline_experiment_id: str, candidate_experiment_id: str,
 @app.get("/api/dashboard")
 def dashboard(s: ExperimentService = Depends(svc)):
     exps = s.repo.list_experiments(limit=20)
-    runs = s.repo.list_runs(limit=100000)
+    runs = s.repo.list_runs()
     return {
         "experiments": exps,
         "overall": compute_metrics(runs),
@@ -327,7 +344,7 @@ def dashboard(s: ExperimentService = Depends(svc)):
 def model_scoreboard(s: ExperimentService = Depends(svc)):
     """Per-model security score with its parts, plus per-dataset, per-defense and per-technique
     results and the cumulative attack-success curve for each model."""
-    return scoreboard(s.repo.list_runs(limit=100000), s.repo.attack_labels())
+    return scoreboard(s.repo.list_runs(), s.repo.attack_labels())
 
 
 # ----------------------------------------------------------------- reports

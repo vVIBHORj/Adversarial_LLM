@@ -12,7 +12,7 @@ export default function Reports() {
     <>
       <Head kicker="05 / reports" title="Reproducible reports"
         aside="Reports are written to ./reports. Generate them from an experiment page; Markdown previews here, JSON and CSV download." />
-      <Err e={reports.error} />
+      <Err e={reports.error || text.error || attacks.error} />
       <div className="grid g-side">
         <Panel title="Preview">
           {!open && <div className="empty">Select a report.</div>}
