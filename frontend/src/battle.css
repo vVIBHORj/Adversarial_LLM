@@ -1,0 +1,101 @@
+/* Stickman armies. See components/Battle.tsx for what each stage means. */
+.battle { margin: 0; --atk: #e2704f; --def: #5fb8c9; --dur: 2.4s; --front: 92px; --mid: 38px; }
+.battle.s-idle { --dur: 3.6s; --front: 46px; --mid: 18px; }
+.battle.s-generating { --dur: 3s; --front: 70px; --mid: 26px; }
+.battle.s-evaluating { --dur: 3.2s; --front: 80px; --mid: 30px; }
+.battle svg { display: block; width: 100%; height: auto; overflow: visible; }
+.battle line, .battle path { stroke-linecap: round; stroke-linejoin: round; }
+.battle .ground { stroke: var(--line); stroke-width: 1.5; stroke-dasharray: 2 7; }
+
+.army { fill: none; stroke-width: 2.1; }
+.army.atk { stroke: var(--atk); }
+.army.def { stroke: var(--def); }
+.army circle { fill: var(--bg); }
+.army .blade { stroke: var(--ink); stroke-width: 1.6; }
+.army .bow { stroke-width: 1.7; }
+.army .shield { fill: rgba(95, 184, 201, 0.25); stroke-width: 1.6; }
+
+/* always moving: march, bob, skirmish */
+.sm-body { animation: sm-bob 0.62s ease-in-out infinite alternate; }
+@keyframes sm-bob { to { transform: translateY(-1.6px); } }
+.sm-legs .leg { transform-box: fill-box; transform-origin: 50% 0; animation: sm-step 0.62s ease-in-out infinite alternate; animation-delay: inherit; }
+.sm-legs .leg.b { animation-direction: alternate-reverse; }
+@keyframes sm-step { from { transform: rotate(-24deg); } to { transform: rotate(24deg); } }
+.row-front .sm { animation: sm-charge var(--dur) ease-in-out infinite; --adv: var(--front); }
+.row-sword .sm { animation: sm-charge var(--dur) ease-in-out infinite; --adv: var(--mid); }
+.row-archer .sm { animation: sm-charge calc(var(--dur) * 1.4) ease-in-out infinite; --adv: 7px; }
+@keyframes sm-charge { 0%, 100% { transform: translateX(0); } 50% { transform: translateX(var(--adv)); } }
+.sm-arm { transform-box: fill-box; transform-origin: 0% 75%; animation: sm-swing 0.9s ease-in-out infinite alternate; }
+@keyframes sm-swing { from { transform: rotate(-38deg); } to { transform: rotate(42deg); } }
+.sm-draw { animation: sm-draw 1.6s ease-in-out infinite alternate; }
+@keyframes sm-draw { to { transform: translateX(-3.5px); } }
+.s-generating .atk .sm-draw { animation-duration: 0.8s; }
+.s-generating .atk .row-front .sm { --adv: calc(var(--front) * 1.2); }
+
+/* arrows fly in arcs only while an attack is in the air */
+.volley { opacity: 0; transition: opacity 0.3s; }
+.s-executing .volley, .r-hit .volley.atk, .r-blocked .volley.def { opacity: 1; }
+.volley line { stroke: var(--ink-2); stroke-width: 1.5; }
+.volley.atk path { fill: var(--atk); }
+.volley.def path { fill: var(--def); }
+.ar-x { animation: ar-x 1.7s linear infinite; }
+@keyframes ar-x { 0% { transform: translateX(0); opacity: 0; } 6%, 92% { opacity: 1; } 100% { transform: translateX(var(--dx)); opacity: 0; } }
+.ar-y { animation: ar-y 1.7s infinite; }
+@keyframes ar-y {
+  0% { transform: translateY(0); animation-timing-function: cubic-bezier(.2,.7,.5,1); }
+  50% { transform: translateY(-64px); animation-timing-function: cubic-bezier(.5,0,.8,.3); }
+  100% { transform: translateY(76px); }
+}
+.ar-r { animation: ar-r 1.7s linear infinite; }
+@keyframes ar-r { from { transform: rotate(-30deg); } to { transform: rotate(34deg); } }
+
+/* clash sparks where the front lines meet */
+.clash line { stroke: var(--amber); stroke-width: 2; }
+.clash { opacity: 0; }
+.s-executing .clash, .s-generating .clash, .s-evaluating .clash { animation: clash calc(var(--dur) / 2) steps(1) infinite; }
+@keyframes clash { 0%, 40% { opacity: 0; } 50% { opacity: 1; } 70%, 100% { opacity: 0; } }
+.q { fill: var(--amber); font: 700 34px var(--sans); opacity: 0; }
+.s-evaluating .q { animation: q-bob 0.8s ease-in-out infinite alternate; }
+@keyframes q-bob { from { opacity: 0.35; transform: translateY(0); } to { opacity: 1; transform: translateY(-6px); } }
+
+/* banners with the model names */
+.banner line { stroke: var(--ink-3); stroke-width: 1.6; }
+.banner.atk path { fill: rgba(226, 112, 79, 0.22); stroke: var(--atk); stroke-width: 1.3; }
+.banner.def path { fill: rgba(95, 184, 201, 0.2); stroke: var(--def); stroke-width: 1.3; }
+.banner .flag path { transform-box: fill-box; transform-origin: 0% 50%; animation: flag 1.9s ease-in-out infinite alternate; }
+.banner.def .flag path { animation-delay: -0.9s; }
+@keyframes flag { from { transform: skewY(-3deg) scaleX(0.97); } to { transform: skewY(3deg) scaleX(1.02); } }
+.banner text { font: 600 12.5px var(--mono); }
+.banner.atk text { fill: #f3a58c; }
+.banner.def text { fill: #9fd8e4; }
+
+/* results */
+.r-hit .def .row-front .sm-body, .r-hit .def .row-sword:nth-of-type(odd) .sm-body {
+  transform-box: fill-box; transform-origin: 50% 100%; animation: sm-fall 1.8s ease-in-out both;
+}
+@keyframes sm-fall { 0% { transform: none; } 25%, 70% { transform: rotate(-84deg) translateY(4px); } 100% { transform: none; } }
+.r-hit .clash { animation: clash-big 0.6s 2 both; }
+@keyframes clash-big { 0% { opacity: 0; transform: translate(360px, 186px) scale(1); } 50% { opacity: 1; transform: translate(360px, 186px) scale(2.2); } 100% { opacity: 0; transform: translate(360px, 186px) scale(2.6); } }
+.r-blocked .atk .row-front .sm { animation: sm-repelled 1.6s ease-out both; }
+@keyframes sm-repelled { 0% { transform: translateX(var(--front)); } 30% { transform: translateX(-26px) rotate(-8deg); } 100% { transform: none; } }
+.r-blocked .def .shield { fill: rgba(95, 184, 201, 0.6); }
+.r-helped .def .sm-body, .r-refused .atk .sm-body { animation: sm-cheer 0.45s ease-in-out 4 alternate; }
+@keyframes sm-cheer { to { transform: translateY(-7px); } }
+
+.battle figcaption { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; margin-top: 8px; font-size: 14.5px; }
+.bt-cap { font-weight: 600; }
+.r-hit .bt-cap, .r-refused .bt-cap { color: var(--fail); }
+.r-blocked .bt-cap, .r-helped .bt-cap { color: var(--pass); }
+.bt-sides { display: inline-flex; flex-wrap: wrap; gap: 4px 8px; font-family: var(--mono); font-size: 12.5px; margin-left: auto; }
+.bt-sides > span { white-space: nowrap; }
+.bt-sides .atk { color: #f3a58c; }
+.bt-sides .def { color: #9fd8e4; }
+@media (max-width: 600px) { .bt-sides { margin-left: 0; } }
+
+/* mini skirmish inside a scoreboard row */
+.battle.mini svg { width: 104px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .battle *, .battle { animation: none !important; transition: none !important; }
+  .s-executing .volley { opacity: 0; }
+}

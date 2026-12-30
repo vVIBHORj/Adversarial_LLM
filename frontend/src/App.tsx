@@ -21,12 +21,12 @@ function useHash() {
 }
 
 const NAV = [
-  ["/", "01", "Overview"],
-  ["/datasets", "02", "Datasets"],
-  ["/runner", "03", "Experiments"],
-  ["/live", "04", "Live feed"],
-  ["/defense", "05", "Defense Lab"],
-  ["/reports", "06", "Reports"],
+  ["/", "Scoreboard"],
+  ["/live", "Live battle"],
+  ["/runner", "Experiments"],
+  ["/defense", "Defense Lab"],
+  ["/datasets", "Datasets"],
+  ["/reports", "Reports"],
 ] as const;
 
 export default function App() {
@@ -56,9 +56,9 @@ export default function App() {
           <div className="sub">Local LLM security bench</div>
         </div>
         <nav className="nav">
-          {NAV.map(([href, k, label]) => (
-            <a key={href} href={`#${href}`} className={active(href) ? "active" : ""}>
-              <span className="k">{k}</span>{label}
+          {NAV.map(([href, label]) => (
+            <a key={href} href={`#${href}`} className={active(href) ? "active" : ""} aria-current={active(href) ? "page" : undefined}>
+              {label}
             </a>
           ))}
         </nav>

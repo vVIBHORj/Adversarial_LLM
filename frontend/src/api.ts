@@ -189,3 +189,20 @@ export function short(id: string | null | undefined, n = 8): string {
   if (!id) return "—";
   return id.length > n + 4 ? id.slice(0, n + 4) : id;
 }
+
+export interface ScoreComponent { weight: number; value: number | null; numerator: number; denominator: number; rate: number | null }
+export interface RateRow {
+  runs: number; attacks: number; hits: number; asr: number | null; benign: number; benign_ok: number;
+  PASS: number; FAIL: number; INCONCLUSIVE: number;
+}
+export interface ModelScore {
+  model: string; score: number | null; grade: string; scored_runs: number; score_version: string;
+  components: Record<string, ScoreComponent>; metrics: Metrics;
+  by_dataset: (RateRow & { dataset: string })[];
+  by_defense: (RateRow & { defense_id: string; score: number | null; grade: string })[];
+  by_technique: (RateRow & { technique: string })[];
+  curve: { n: number; asr: number }[];
+  last_run_at: string;
+}
+export interface Scoreboard { models: ModelScore[]; score_version: string; weights: Record<string, number>; min_scored_runs: number }
+export const scoreboardApi = () => req<Scoreboard>("/api/scoreboard");

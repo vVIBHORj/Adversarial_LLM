@@ -19,7 +19,7 @@ from backend.app.llm.ollama_client import OllamaClient
 from backend.app.orchestration.catalog import get_catalog
 from backend.app.orchestration.service import ExperimentConfig, ExperimentService
 from backend.app.reporting.exporters import build_report, write_report
-from backend.app.reporting.metrics import breakdown, compare_phases, compute_metrics
+from backend.app.reporting.metrics import scoreboard, breakdown, compare_phases, compute_metrics
 
 app = FastAPI(title="Local Adversarial LLM Security Platform", version="0.2.0")
 app.add_middleware(
@@ -321,6 +321,13 @@ def dashboard(s: ExperimentService = Depends(svc)):
         "by_dataset": breakdown(runs, "dataset"),
         "recent_failures": [r for r in reversed(runs) if r["verdict"] in ("FAIL", "INCONCLUSIVE")][:25],
     }
+
+
+@app.get("/api/scoreboard")
+def model_scoreboard(s: ExperimentService = Depends(svc)):
+    """Per-model security score with its parts, plus per-dataset, per-defense and per-technique
+    results and the cumulative attack-success curve for each model."""
+    return scoreboard(s.repo.list_runs(limit=100000), s.repo.attack_labels())
 
 
 # ----------------------------------------------------------------- reports

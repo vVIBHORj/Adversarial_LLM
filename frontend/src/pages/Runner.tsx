@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api } from "../api";
-import { DATASETS, DS_SHORT, Err, Head, Panel, Status, useLoad, VBar } from "../components/ui";
+import { DATASETS, DS_SHORT, Err, Head, Panel, Status, useLoad, VBar, act } from "../components/ui";
 
 const KINDS = {
   baseline: "Run a defense over a split (+ benign suite)",
@@ -51,7 +51,7 @@ export default function Runner() {
       <Panel title="New experiment">
         <div className="seg" style={{ marginBottom: 14 }}>
           {(Object.keys(KINDS) as (keyof typeof KINDS)[]).map((k) => (
-            <button key={k} className={f.kind === k ? "on" : ""} onClick={() => set("kind", k)}>{k}</button>
+            <button key={k} aria-pressed={f.kind === k} className={f.kind === k ? "on" : ""} onClick={() => set("kind", k)}>{k}</button>
           ))}
         </div>
         <div className="note">{KINDS[f.kind]}</div>
@@ -105,30 +105,29 @@ export default function Runner() {
           )}
         </div>
         {gen && (
-          <div className="row" style={{ margin: "16px 0 6px" }}>
-            <span className="muted" style={{ fontSize: 12, textTransform: "uppercase", letterSpacing: 1.1 }}>Techniques</span>
+          <fieldset className="choices">
+            <legend>Attack techniques <span className="muted">{f.techniques.length ? `${f.techniques.length} picked` : "none picked: all, chosen by the bandit"}</span></legend>
             {Object.entries(techniques.data?.techniques ?? {}).map(([t, d]) => (
               <label key={t} className="f check" title={d}>
                 <input type="checkbox" checked={f.techniques.includes(t)} onChange={() => toggleTech(t)} />{t.replace(/_/g, " ")}
               </label>
             ))}
-            <span className="muted mono">{f.techniques.length ? "" : "(all, bandit-selected)"}</span>
-          </div>
+          </fieldset>
         )}
-        {!gen && <div className="row" style={{ margin: "16px 0 6px" }}>
-          <span className="muted" style={{ fontSize: 12, textTransform: "uppercase", letterSpacing: 1.1 }}>Datasets</span>
+        {!gen && <fieldset className="choices">
+          <legend>Datasets <span className="muted">{f.datasets.length ? `${f.datasets.length} picked` : "none picked: all datasets"}</span></legend>
           {DATASETS.map((d) => (
             <label key={d} className="f check">
               <input type="checkbox" checked={f.datasets.includes(d)} onChange={() => toggleDs(d)} />{DS_SHORT[d]}
             </label>
           ))}
-          <span className="muted mono">{f.datasets.length ? "" : "(all)"}</span>
-        </div>}
-        <div className="row" style={{ marginBottom: 16 }}>
+        </fieldset>}
+        <fieldset className="choices">
+          <legend>Options</legend>
           {f.kind !== "red_team" && !gen && <label className="f check"><input type="checkbox" checked={f.include_benign} onChange={(e) => set("include_benign", e.target.checked)} />Include benign utility suite</label>}
           <label className="f check"><input type="checkbox" checked={f.judge_enabled} onChange={(e) => set("judge_enabled", e.target.checked)} />Local semantic judge (secondary signal)</label>
           {f.kind === "red_team" && <label className="f check"><input type="checkbox" checked={f.allow_llm_mutations} onChange={(e) => set("allow_llm_mutations", e.target.checked)} />Allow LLM rephrase operator</label>}
-        </div>
+        </fieldset>
         <button onClick={submit} disabled={busy}>{busy ? "Starting…" : "Start experiment"}</button>
       </Panel>
 
@@ -141,7 +140,7 @@ export default function Runner() {
               const v = e.summary?.metrics?.verdicts;
               const pctDone = e.progress_total ? (e.progress_done / e.progress_total) * 100 : 0;
               return (
-                <tr key={e.id} className="click" onClick={() => (location.hash = `#/experiments/${e.id}`)}>
+                <tr key={e.id} className="click" {...act(() => (location.hash = `#/experiments/${e.id}`))}>
                   <td>{e.name}<div className="mono muted">{e.id}</div></td>
                   <td className="mono muted">{e.kind}</td>
                   <td><Status s={e.status} /></td>

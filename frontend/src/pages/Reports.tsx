@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api } from "../api";
-import { Err, Head, Panel, useLoad } from "../components/ui";
+import { Err, Head, Panel, useLoad, act } from "../components/ui";
 
 export default function Reports() {
   const reports = useLoad(() => api.reports(), []);
@@ -24,7 +24,7 @@ export default function Reports() {
               <thead><tr><th>Experiment</th><th>Format</th><th>Created</th></tr></thead>
               <tbody>
                 {(reports.data ?? []).map((r) => (
-                  <tr key={r.id} className="click" onClick={() => (r.format === "md" ? setOpen(r.id) : window.open(`/api/reports/${r.id}`))}>
+                  <tr key={r.id} className="click" {...act(() => (r.format === "md" ? setOpen(r.id) : window.open(`/api/reports/${r.id}`)))}>
                     <td className="mono">{r.experiment_id}</td>
                     <td className="mono">{r.format}</td>
                     <td className="mono muted">{r.created_at.replace("T", " ").slice(0, 16)}</td>

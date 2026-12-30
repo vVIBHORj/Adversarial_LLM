@@ -230,6 +230,14 @@ class Repository:
             out.append(row)
         return out
 
+    def attack_labels(self) -> dict[str, str]:
+        """attack_id -> technique (LLM generated) or operator name (mutations)."""
+        out = {}
+        for row in self._all("SELECT id, operator, params_json FROM attack_cases", ()):
+            params = json.loads(row["params_json"] or "null") or {}
+            out[row["id"]] = params.get("technique") or row["operator"]
+        return out
+
     def max_run_rowid(self) -> int:
         row = self._one("SELECT COALESCE(MAX(rowid), 0) AS m FROM runs")
         return int(row["m"]) if row else 0

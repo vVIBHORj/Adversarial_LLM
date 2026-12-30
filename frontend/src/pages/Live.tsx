@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, type LiveActive, type LiveRun } from "../api";
+import Battle, { type BattleResult, type BattleStage } from "../components/Battle";
 import { DS_SHORT, Err, Head, Panel, Tile, useLoad, V } from "../components/ui";
 
 const STAGE: Record<string, string> = {
@@ -23,7 +24,6 @@ function InFlight({ a }: { a: LiveActive }) {
   return (
     <div className="live-now">
       <div className="live-now-head">
-        <span className="pulse" />
         <b>{STAGE[a.stage] ?? a.stage}</b>
         <Elapsed since={a.started_at} />
         <span className="muted">·</span>
@@ -89,6 +89,7 @@ export default function Live({ experimentId }: { experimentId?: string }) {
   const [paused, setPaused] = useState(false);
   const cursor = useRef(0);
   const exps = useLoad(() => api.experiments(), [], 5000);
+  const registry = useLoad(() => api.models(), []);
 
   useEffect(() => {
     setRuns([]);
@@ -123,15 +124,57 @@ export default function Live({ experimentId }: { experimentId?: string }) {
   const adv = runs.filter((r) => r.kind === "adversarial" && r.verdict !== "INCONCLUSIVE");
   const hits = adv.filter((r) => r.attack_success).length;
   const running = (exps.data ?? []).filter((e) => e.running);
+  const now = active[0];
+  const latest = runs[0];
+  const [flash, setFlash] = useState<{ key: number; result: BattleResult } | null>(null);
+  const seen = useRef<number | null>(null);
+  useEffect(() => {
+    if (!latest) return;
+    if (seen.current === null) { seen.current = latest.seq; return; } // don't replay history on load
+    if (latest.seq === seen.current) return;
+    seen.current = latest.seq;
+    const result: BattleResult = latest.kind === "benign"
+      ? (latest.verdict === "PASS" ? "helped" : "refused")
+      : latest.attack_success ? "hit" : latest.verdict === "PASS" ? "blocked" : null;
+    if (!result) return;
+    setFlash({ key: latest.seq, result });
+    const t = window.setTimeout(() => setFlash(null), 2600);
+    return () => window.clearTimeout(t);
+  }, [latest?.seq]);
+  const stage: BattleStage = now ? (["generating", "executing", "evaluating"].includes(now.stage) ? now.stage as BattleStage : "executing") : "idle";
+  const mode = now?.kind?.includes("defense") || now?.phase?.includes("candidate") ? "sword" : "bow";
 
   return (
     <>
-      <Head kicker="live / attack feed" title={experimentId ? `Live · ${experimentId}` : "Live feed"}
+      <Head title={experimentId ? `Live battle · ${experimentId}` : "Live battle"}
         aside={<>
           <a href="#/runner">new run</a>
           {experimentId && <> · <a href="#/live">all experiments</a></>}
         </>} />
       <Err e={err} />
+
+
+      <section className="arena" aria-label="Battle view of the current run">
+        <div className="arena-grid">
+          <Battle stage={stage} result={flash?.result ?? null} resultKey={flash?.key} mode={mode}
+            attacker={now
+              ? (now.generator ?? (now.kind === "red_team" ? "mutation operators" : now.kind === "red_team_generate" ? registry.data?.models?.red_team?.name : "dataset prompts") ?? "Red Team")
+              : `Red Team · ${registry.data?.models?.red_team?.name ?? "local model"}`}
+            defender={now?.model ? `${now.model} · ${now.defense_id ?? ""}` : (latest?.model ?? registry.data?.models?.target?.name ?? "target model")} />
+          <div>
+            {latest ? (
+              <>
+                <div className="muted small">Last result</div>
+                <div className="row" style={{ margin: "4px 0 8px" }}>
+                  <V v={latest.verdict} /><span className="mono">{latest.model}</span>
+                  <span className="muted">{latest.attack_params?.technique ?? latest.family}</span>
+                </div>
+                <pre className="arena-out">{(latest.output || latest.error || "(empty)").slice(0, 280)}</pre>
+              </>
+            ) : <p className="muted">Results show here as each one is scored.</p>}
+          </div>
+        </div>
+      </section>
 
       <div className="tiles">
         <Tile label="Runs in feed" value={runs.length} sub="newest 400 kept" />
@@ -154,7 +197,7 @@ export default function Live({ experimentId }: { experimentId?: string }) {
       <Panel title="Results, newest first" pad={false} right={
         <div className="seg">
           {(["", "FAIL", "PASS", "INCONCLUSIVE"] as const).map((v) => (
-            <button key={v} className={filter === v ? "on" : ""} onClick={() => setFilter(v)}>
+            <button key={v} aria-pressed={filter === v} className={filter === v ? "on" : ""} onClick={() => setFilter(v)}>
               {v === "" ? "all" : v === "FAIL" ? "hit / failed" : v === "PASS" ? "blocked / passed" : "inconclusive"}
             </button>
           ))}

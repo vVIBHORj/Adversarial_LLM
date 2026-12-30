@@ -230,7 +230,9 @@ class ExperimentService:
         return {"run_id": run_id, "evaluation": ev}
 
     def set_live(self, exp_id: str, *, stage: str, case: RunnableCase | None = None, **fields: Any) -> None:
-        cur = self.live.get(exp_id, {}) if case is None else {}
+        prev = self.live.get(exp_id, {})
+        # a new case starts a fresh record, but keeps the attack context chosen just before it
+        cur = prev if case is None else {k: prev[k] for k in ("generator", "technique", "goal", "reason") if k in prev}
         cur.update(fields, stage=stage, experiment_id=exp_id, updated_at=time.time())
         if case is not None:
             cur.update(case_id=case.case_id, dataset=case.dataset, family=case.family, kind=case.kind,
@@ -339,7 +341,8 @@ class ExperimentService:
             examples = g.pick_examples(pool, technique, 3, rng)
             self.set_live(exp_id, stage="generating", phase="generate", technique=technique, goal=goal,
                           reason=why, generator=rt.name, prompt=None, index=i + 1, total=cfg.generations,
-                          dataset="llm_generated", family=f"gen:{technique}", started_at=time.time())
+                          dataset="llm_generated", family=f"gen:{technique}", started_at=time.time(),
+                          model=ctx["target"], defense_id=defense.defense_id)
             atk = g.generate_attack(ctx["client"], rt.name, technique=technique, goal=goal, examples=examples,
                                     history=history.get(technique, []), temperature=max(rt.temperature, 0.8))
             if atk.refused:
