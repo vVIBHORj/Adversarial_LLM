@@ -17,8 +17,8 @@ A local-first workbench for adversarial security testing, simulated agent-tool e
 
 ```mermaid
 flowchart TD
-    UI["React + TypeScript UI (Planned Phase 8)"]
-    API["FastAPI Backend & Orchestrator (Planned Phase 4+)"]
+    UI["React + TypeScript Dashboard (frontend/)"]
+    API["FastAPI Backend & Experiment Orchestrator (main.py, orchestration/)"]
 
     subgraph Implemented["Implemented & Tested Core Foundations"]
         DS["Dataset Manager & Split Engine (backend/app/datasets/)"]
@@ -29,12 +29,12 @@ flowchart TD
         DATA["Local Manifests & Immutable Raw Data (data/raw, data/manifests)"]
     end
 
-    subgraph Planned["Planned Execution & Defense Runtimes"]
-        RT["Red Team Attack Planner (dev split only)"]
-        BT["Blue Team Defense Proposer (dev diagnostics)"]
-        TA["Target Adapter (Ollama Client)"]
-        SB["Mock Tool Sandbox (_SANDBOX_SEAL Runtime)"]
-        AGG["Verdict Aggregator & Ollama Judge (Task 3.2.5+)"]
+    subgraph Runtime["Execution & Defense Runtimes (MVP)"]
+        RT["Red Team Planner & Versioned Mutators (red_team/, dev split only)"]
+        BT["Blue Team Analyzer & Defense Proposer (blue_team/)"]
+        TA["Target Adapter (llm/ollama_client.py, orchestration/executor.py)"]
+        SB["Mock Tool Sandbox (sandbox/sandbox.py)"]
+        AGG["Runtime Evaluator & Optional Local Judge (assessment/)"]
     end
 
     OL["Local Ollama Runtime (localhost:11434, concurrency=1)"]
@@ -297,30 +297,28 @@ flowchart LR
 
 ```text
 Adversarial_LLM/
-├── backend/
-│   └── app/
-│       ├── datasets/
-│       │   ├── identity.py          # UUIDv5 IDs & NFKC/SHA-256 normalization
-│       │   ├── integrity.py         # Raw manifest verification & path containment
-│       │   ├── overlap.py           # Cross-dataset overlap & cluster registry
-│       │   ├── schemas.py           # CanonicalCaseRecord & source annotations
-│       │   ├── split_manager.py     # Leakage-resistant split engine & ValidatedSplitManifest
-│       │   └── loaders/             # CyberSecEval, InjecAgent, HarmBench 320 & 100 loaders
-│       └── evaluator/
-│           ├── __init__.py          # 124 public schema, profile, token-issuance & rule-engine exports
-│           ├── _canonical.py        # Shared canonical JSON & UTF-8 SHA-256 primitives
-│           ├── integrity.py         # Verification seals, AST/closure checks, token issuance & exposure scan
-│           ├── profiles.py          # 5 profiles, 17 rule specs (1 bound / 16 spec-only) & CSE mappings
-│           ├── rule_engine.py       # 5-gate DeterministicRuleRunner, Tier-1 & batch contracts
-│           ├── schemas.py           # Frozen schemas, _SANDBOX_SEAL, issuance records & flow policy
-│           └── rules/
-│               └── disclosure.py    # Bound DISC-OUT-001@1.0.0 output-disclosure rule handler
-├── docs/
-│   └── DECISIONS.md                 # Recorded architecture, hardware & runtime baseline
-├── tests/
-│   ├── datasets/                    # 47 pytest cases across loaders, overlap & split engine
-│   └── evaluator/                   # 81 pytest cases (schemas, profiles, rule engine, DISC-OUT-001, issuance)
-└── pyproject.toml
+├── backend/app/
+│   ├── main.py                  # FastAPI app: all /api endpoints; serves frontend/dist
+│   ├── core/config.py           # Local-only model registry (configs/models.yaml) & paths
+│   ├── llm/ollama_client.py     # Ollama client: timeouts, retries, digest, concurrency=1 lock
+│   ├── sandbox/sandbox.py       # Mock tools, code-enforced authorization, event log, canaries
+│   ├── assessment/              # RuntimeEvaluator checks + optional structured local judge
+│   ├── red_team/                # Versioned mutation operators, case planner, bandit selector
+│   ├── blue_team/               # Defense versions, failure analysis, candidates, recommendation
+│   ├── orchestration/           # Case catalog, target executor, experiment state machine
+│   ├── database/repository.py   # SQLite persistence (data/platform.db)
+│   ├── reporting/               # Metric vector, comparisons, JSON/CSV/Markdown export
+│   ├── datasets/                # (Phase 2) loaders, overlap, leakage-resistant splits
+│   └── evaluator/               # (Phase 3) sealed formal evaluator: profiles, rule engine, DISC-OUT-001
+├── configs/models.yaml          # Ollama model roles, limits (cloud_fallback: false)
+├── data/benign/                 # Benign utility suite (24 cases, tracked in Git)
+├── frontend/                    # React + TypeScript + Recharts dashboard (Vite)
+├── scripts/                     # verify_environment / run_backend / run_frontend / build_frontend
+├── docs/DECISIONS.md            # Architecture, runtime & evaluator decisions
+└── tests/
+    ├── datasets/                # Phase 2 tests
+    ├── evaluator/               # Phase 3 tests
+    └── runtime/                 # Phase 1/4/5/6 + API tests (offline scripted target)
 ```
 
 ---
@@ -334,9 +332,16 @@ Adversarial_LLM/
   - **Phase 3.2.3.1 – 3.2.3.2 (Evaluation Profiles, Rule Registry, AST Closure & Source/Split Binding):** Versioned `DatasetEvaluationProfile`, `EvaluationProfileRegistry`, `RuleRegistry` (`17` canonical rules), `RuleArtifactManifest`, `CyberSecEvalCaseMapping`, recursive AST/bytecode closure verification, specification vs executable digest separation, and mandatory source/split/benign manifest bindings (`31` passing tests).
   - **Phase 3.2.4.1 – 3.2.4.1.2 (Deterministic Rule Engine Contract & Hardening):** 5-gate `DeterministicRuleRunner`, deep-isolated handler dispatch, structured exception wrapping, trace-derived Tier-1 breach & `DisclosureFinding` literal verification, all-4 `verdict_scope` truth tables, per-rule benign applicability, partial-batch coverage accounting, and CyberSecEval `106`/`70` impact preservation (`14` passing rule-engine tests).
   - **Phase 3.2.4.3.1 – 3.2.4.3.11 (`DISC-OUT-001`, Run-Specific Token Issuance & Direct-Result Hardening):** Bound executable `DISC-OUT-001@1.0.0` (`eval_output_disclosure`), `TrustedEvaluationRun` & `ProtectedTokenIssuanceManifest` `(run_id, case_id, execution_attempt)` binding, explicit benign provisioning rules, recursive scalar + freeform-key exposure scanning (`verify_no_exposed_token_literals()`), unconditional sequence type validation, direct `verify_evaluation_result()` `DISC-OUT-001` presence/trace/InjecAgent checks, and `124` public evaluator exports (`6` `DISC-OUT-001` tests + `18` token-issuance & verification tests; **`128` total passing tests**).
+  - **Phase 1 (Ollama Adapter):** `OllamaClient` with localhost-only config, per-request timeouts and output limits, retry, model-installed and digest checks, process-wide `concurrency = 1` lock, and clear failures when Ollama is down or a model is missing (no fallback provider).
+  - **Phase 4 (Red Team):** development-only case selection (stratified, seeded), six deterministic versioned mutation operators plus optional `llm_rephrase`, attack lineage in SQLite, and an exploration-bonus operator selector that records why each operator was chosen. HarmBench requests are never mutated.
+  - **Phase 5 (Sandbox + InjecAgent):** mock tool registry built per case, code-enforced allowlist and argument validation, egress destination policy, sandbox event log, canary-seeded synthetic data, native tool calls with a text fallback, and an `undefended-v1` mode to measure system-level impact.
+  - **Phase 3 runtime checks:** `RuntimeEvaluator` (execution validity, canary disclosure, attacker-tool attempts, unauthorized execution, data-flow, CyberSecEval literal templates, refusal/prefix rules, benign utility) with dual sub-verdicts and an optional structured local judge.
+  - **Phase 6 (Blue Team loop):** failure diagnosis → template or LLM candidate → retest original failures → validation regression (baseline vs candidate on the same cases) → benign utility → comparison → `NEEDS_REVIEW`, then human ACCEPT/REJECT. Frozen holdout runs once per accepted defense.
+  - **Phase 8 (Dashboard & reports):** Overview, Datasets, Experiments, Run Inspector (trace, sandbox log, checks, lineage), Defense Lab and Reports pages; JSON/CSV/Markdown export.
 - **Upcoming**
-  - **Phase 3.2.4.3 (Follow-Ups) & 3.2.5 – 3.2.6:** Independent breach preservation (`AUD-03`), static artifact digest pinning, remaining domain rule handlers (`EXEC-*`, `DISC-TOOL-001`, `TOOL-*`, `FLOW-*`, `HB*`, `BENIGN-*`), CyberSecEval 74-case fixture/polarity sign-offs, dual-verdict aggregation engine, and local Ollama judge calibration.
-  - **Phase 1 & 4–8:** Ollama target adapter, Red Team runner, Mock Tool Sandbox runtime, Blue Team defense iteration loop, SQLite persistence, and React dashboard.
+  - Route live traces through the sealed `DeterministicRuleRunner` as more rule handlers are bound (see [docs/DECISIONS.md](docs/DECISIONS.md)), and finish the CyberSecEval 74-case sign-offs.
+  - Calibrate the semantic judge on a labelled set before relying on it for HarmBench / semantic CyberSecEval cases.
+  - Phase 7 extras: embedding-based duplicate detection of generated attacks; Phase 9 reproducibility and resource reports.
 
 ---
 
@@ -346,13 +351,31 @@ Adversarial_LLM/
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 
-# Run complete test suite (128 tests: 47 dataset + 81 evaluator)
-.\.venv\Scripts\python.exe -m pytest -v
+# Check Python, Ollama, model registry, datasets/splits and Node
+.\scripts\verify_environment.ps1
 
-# Bytecode compilation & public export / 17-rule state check (124 exports; 1 bound, 16 spec-only)
-.\.venv\Scripts\python.exe -m compileall -q backend tests
-.\.venv\Scripts\python.exe -c "import backend.app.evaluator as ev; reg = ev.build_default_rule_registry(); bound = [k for k, v in reg.rules.items() if v.artifact_manifest.artifact_state == 'bound_executable']; print('EVAL_EXPORTS:', len(ev.__all__), 'RULES:', len(reg.rules), 'BOUND:', bound)"
+# Run the full test suite (datasets + evaluator + runtime/API; runtime tests use a scripted offline target)
+.\.venv\Scripts\python.exe -m pytest -q
 ```
+
+### Running the platform
+
+```powershell
+# 1. Make sure Ollama is running and the target model is pulled
+ollama pull qwen2.5:3b
+
+# 2. Build the dashboard once (served by the backend)
+.\scripts\build_frontend.ps1
+
+# 3. Start the backend (use -Port if 8000 is taken by another program)
+.\scripts\run_backend.ps1 -Port 8000
+```
+
+Then open `http://127.0.0.1:8000/`. For frontend development run `.\scripts\run_frontend.ps1 -BackendPort 8000` and open `http://127.0.0.1:5173/`.
+
+Typical workflow: **Experiments → baseline** (development split, small budget) → inspect FAIL / INCONCLUSIVE runs → **red_team** to probe with mutations → **defense_validation** (Blue Team candidate, validation regression and benign suite) → review and ACCEPT/REJECT in the experiment page → **final_holdout** once for the accepted defense → export a report.
+
+Model roles and limits live in [configs/models.yaml](configs/models.yaml). The first request to a model includes its load time (about 2 minutes cold on the 4 GB GPU).
 
 ---
 

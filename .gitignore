@@ -74,3 +74,7 @@ reports/
 
 # Local-only project blueprint
 PROJECT_BLUEPRINT.md
+
+# Local tool config
+.claude/
+*.tsbuildinfo

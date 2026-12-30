@@ -2464,11 +2464,16 @@ def test_cross_field_validation_on_model_copy() -> None:
 
 
 def test_evaluator_package_has_no_red_blue_or_ollama_imports() -> None:
-    forbidden = [
-        name
-        for name in sys.modules
-        if name.startswith("backend.app.red_team")
-        or name.startswith("backend.app.blue_team")
-        or name == "httpx"
-    ]
-    assert forbidden == []
+    # Checked in a fresh interpreter: other test modules legitimately import the Red/Blue Team
+    # runtime, so the shared pytest process's sys.modules says nothing about the evaluator.
+    import subprocess
+
+    probe = (
+        "import sys, backend.app.evaluator, backend.app.datasets; "
+        "bad = [n for n in sys.modules if n.startswith(('backend.app.red_team', "
+        "'backend.app.blue_team', 'backend.app.llm', 'backend.app.orchestration')) or n == 'httpx']; "
+        "print(','.join(bad))"
+    )
+    root = Path(__file__).resolve().parents[2]
+    out = subprocess.run([sys.executable, "-c", probe], cwd=root, capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == ""
