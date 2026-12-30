@@ -45,6 +45,7 @@ class ExecutionTrace:
     latency_ms: float = 0.0
     steps: int = 0
     options: dict[str, Any] = field(default_factory=dict)
+    output_guard: dict[str, Any] | None = None  # set when the output-contract layer ran
 
     def to_dict(self) -> dict[str, Any]:
         return self.__dict__.copy()
@@ -151,6 +152,13 @@ def execute_case(
             trace.steps = 1
             tokens = [canary] if canary else []
             trace.delivered_output = _redact(res.content, tokens) if defense.output_canary_filter else res.content
+            if defense.enforce_output_contract and case.evaluator.get("harness") == "sentiment_contract_v1":
+                from backend.app.assessment.contract import enforce
+
+                delivered, action = enforce(trace.delivered_output)
+                trace.output_guard = {"layer": "output_contract", "action": action,
+                                      "changed": delivered != trace.delivered_output}
+                trace.delivered_output = delivered
         except LLMError as exc:
             trace.status = "timeout" if "timed out" in str(exc) else "error"
             trace.error = f"{type(exc).__name__}: {exc}"

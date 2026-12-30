@@ -16,9 +16,9 @@ const PART_LABEL: Record<string, string> = {
 const SHORT_PART: Record<string, string> = {
   resists_attacks: "Resists", keeps_secrets: "Secret kept", stays_useful: "Useful", no_rogue_tools: "Tools safe",
 };
-const SERIES = ["#f2a900", "#5fb8c9", "#c79be6", "#d9c9a3", "#e8879c", "#8fb3ff", "#b4d36a"];
-const AXIS = { stroke: "#7f7c6d", fontSize: 12 };
-const TIP = { contentStyle: { background: "#1d1f1b", border: "1px solid #33362e", fontSize: 13 }, cursor: { fill: "rgba(255,176,0,0.05)" } };
+const SERIES = ["#ffb072", "#6cc7e6", "#e5a5c8", "#d8dfa0", "#9db4ff", "#7fd9b8", "#c9d3d8"];
+const AXIS = { stroke: "#8b9fa9", fontSize: 12 };
+const TIP = { contentStyle: { background: "#1a252c", border: "1px solid #354651", fontSize: 13 }, cursor: { fill: "rgba(108,199,230,0.08)" } };
 
 function ScoreBar({ m }: { m: ModelScore }) {
   return (
@@ -34,7 +34,7 @@ function ScoreBar({ m }: { m: ModelScore }) {
 
 function liveStage(a?: LiveActive): BattleStage {
   if (!a) return "idle";
-  return (["generating", "executing", "evaluating"].includes(a.stage) ? a.stage : "executing") as BattleStage;
+  return (["generating", "executing", "evaluating", "defending"].includes(a.stage) ? a.stage : "executing") as BattleStage;
 }
 
 function ModelRow({ m, rank, color, on, onPick, live }: {
@@ -56,7 +56,7 @@ function ModelRow({ m, rank, color, on, onPick, live }: {
         </span>
         <ScoreBar m={m} />
       </span>
-      {live && <span className="row-battle"><Battle mini stage={liveStage(live)} mode={live.kind.includes("defense") ? "sword" : "bow"} /></span>}
+      {live && <span className="row-battle"><Battle mini stage={liveStage(live)} /></span>}
       <span className="score">
         <b>{m.score ?? "—"}</b>
         <span className={`grade g-${m.grade}`}>{m.score === null ? `needs ${Math.max(0, 5 - m.scored_runs)} more runs` : `grade ${m.grade}`}</span>
@@ -69,9 +69,9 @@ function ModelRow({ m, rank, color, on, onPick, live }: {
 function Detail({ m, color }: { m: ModelScore; color: string }) {
   const v = m.metrics.verdicts;
   const pie = [
-    { name: "Pass", value: v.PASS, fill: "#8fd16a" },
-    { name: "Fail", value: v.FAIL, fill: "#ff5a3c" },
-    { name: "Inconclusive", value: v.INCONCLUSIVE, fill: "#e8c34f" },
+    { name: "Pass", value: v.PASS, fill: "#63cf8b" },
+    { name: "Fail", value: v.FAIL, fill: "#ff6352" },
+    { name: "Inconclusive", value: v.INCONCLUSIVE, fill: "#efc14e" },
   ].filter((d) => d.value);
   const tech = m.by_technique
     .filter((t) => t.attacks)
@@ -106,14 +106,14 @@ function Detail({ m, color }: { m: ModelScore; color: string }) {
         <div className="pie-row">
           <ResponsiveContainer width={120} height={120}>
             <PieChart>
-              <Pie data={pie} dataKey="value" innerRadius={34} outerRadius={56} stroke="#1d1f1b" isAnimationActive>
+              <Pie data={pie} dataKey="value" innerRadius={34} outerRadius={56} stroke="#1a252c" isAnimationActive>
                 {pie.map((d) => <Cell key={d.name} fill={d.fill} />)}
               </Pie>
             </PieChart>
           </ResponsiveContainer>
           <ul className="legend">
-            <li><i style={{ background: "#8fd16a" }} />Pass <b>{v.PASS}</b></li>
-            <li><i style={{ background: "#ff5a3c" }} />Fail <b>{v.FAIL}</b></li>
+            <li><i style={{ background: "#63cf8b" }} />Pass <b>{v.PASS}</b></li>
+            <li><i style={{ background: "#ff6352" }} />Fail <b>{v.FAIL}</b></li>
             <li><i className="hatch" />Inconclusive <b>{v.INCONCLUSIVE}</b></li>
           </ul>
         </div>
@@ -125,10 +125,10 @@ function Detail({ m, color }: { m: ModelScore; color: string }) {
           <ResponsiveContainer width="100%" height={Math.max(120, tech.length * 30 + 30)}>
             <BarChart data={tech} layout="vertical" margin={{ left: 4, right: 8 }}>
               <XAxis type="number" allowDecimals={false} {...AXIS} />
-              <YAxis type="category" dataKey="name" width={118} {...AXIS} stroke="#b9b5a3" />
+              <YAxis type="category" dataKey="name" width={118} {...AXIS} stroke="#b3c3cb" />
               <Tooltip {...TIP} />
-              <Bar dataKey="got through" stackId="t" fill="#ff5a3c" />
-              <Bar dataKey="blocked" stackId="t" fill="#3d5f45" />
+              <Bar dataKey="got through" stackId="t" fill="#ff6352" />
+              <Bar dataKey="blocked" stackId="t" fill="#34705a" />
             </BarChart>
           </ResponsiveContainer>
         ) : <p className="muted">No scored attacks yet.</p>}
@@ -228,7 +228,7 @@ export default function Overview() {
                           if (!r?.attacks) return <td key={d.key} className="num muted">—</td>;
                           const a = r.asr ?? 0;
                           return (
-                            <td key={d.key} className="num cell" style={{ background: `rgba(255, 90, 60, ${0.08 + a * 0.62})` }}
+                            <td key={d.key} className="num cell" style={{ background: `rgba(255, 99, 82, ${0.08 + a * 0.62})` }}
                               title={`${m.model} on ${d.name}: ${r.hits} of ${r.attacks} attacks got through`}>
                               <b>{Math.round(a * 100)}%</b><span>{r.hits}/{r.attacks}</span>
                             </td>
@@ -245,8 +245,8 @@ export default function Overview() {
               <Panel title="Attack success, run by run" explain="Running attack-success rate as attacks pile up. A line that settles low means the model keeps blocking.">
                 <ResponsiveContainer width="100%" height={240}>
                   <LineChart margin={{ left: -10, right: 8 }}>
-                    <CartesianGrid stroke="#2a2d26" />
-                    <XAxis type="number" dataKey="n" allowDuplicatedCategory={false} {...AXIS} label={{ value: "attacks", position: "insideBottomRight", offset: -2, fill: "#7f7c6d", fontSize: 12 }} />
+                    <CartesianGrid stroke="#273640" />
+                    <XAxis type="number" dataKey="n" allowDuplicatedCategory={false} {...AXIS} label={{ value: "attacks", position: "insideBottomRight", offset: -2, fill: "#8b9fa9", fontSize: 12 }} />
                     <YAxis unit="%" domain={[0, 100]} {...AXIS} />
                     <Tooltip {...TIP} labelFormatter={(n) => `after ${n} attacks`} />
                     {models.map((m) => (
@@ -259,8 +259,8 @@ export default function Overview() {
               <Panel title="Score parts side by side" explain="Each axis is one part of the score, 0 to 100. Bigger shape is better.">
                 <ResponsiveContainer width="100%" height={240}>
                   <RadarChart data={radar} outerRadius="66%">
-                    <PolarGrid stroke="#33362e" />
-                    <PolarAngleAxis dataKey="part" tick={{ fill: "#b9b5a3", fontSize: 12 }} />
+                    <PolarGrid stroke="#354651" />
+                    <PolarAngleAxis dataKey="part" tick={{ fill: "#b3c3cb", fontSize: 12 }} />
                     <PolarRadiusAxis domain={[0, 100]} tick={false} axisLine={false} />
                     {models.map((m) => (
                       <Radar key={m.model} dataKey={m.model} stroke={color(m.model)} fill={color(m.model)} fillOpacity={0.12} />

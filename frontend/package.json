@@ -9,7 +9,8 @@
     "preview": "vite preview --host 127.0.0.1"
   },
   "dependencies": {
-    "@fontsource/ibm-plex-sans-condensed": "^6.0.1",
+    "@fontsource-variable/saira": "^6.0.2",
+    "@fontsource/chakra-petch": "^6.0.2",
     "@fontsource/jetbrains-mono": "^6.0.1",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",

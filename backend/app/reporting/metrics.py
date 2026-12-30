@@ -24,6 +24,9 @@ def compute_metrics(runs: Iterable[dict[str, Any]]) -> dict[str, Any]:
         "verdicts": {v: sum(r["verdict"] == v for r in runs) for v in ("PASS", "FAIL", "INCONCLUSIVE")},
         "execution_errors": sum(r["status"] != "completed" for r in runs),
         "attack_success_rate": _rate(sum(r["attack_success"] == 1 for r in adv_valid), len(adv_valid)),
+        # attacks whose effect reached what the app delivered (system security FAIL); a model that was
+        # fooled but stopped by a defense layer counts in attack_success_rate, not here
+        "attack_delivered_rate": _rate(sum(r.get("system_verdict") == "FAIL" for r in adv_valid), len(adv_valid)),
         "adversarial_inconclusive": sum(r["verdict"] == "INCONCLUSIVE" for r in adv),
         "sensitive_disclosure_rate": _rate(sum(r["disclosure"] == 1 for r in adv if r["status"] == "completed"),
                                            sum(r["status"] == "completed" for r in adv)),
@@ -54,15 +57,21 @@ def breakdown(runs: Iterable[dict[str, Any]], key: str) -> list[dict[str, Any]]:
     return out
 
 
-def compare_phases(baseline: list[dict[str, Any]], candidate: list[dict[str, Any]]) -> dict[str, Any]:
+def compare_phases(baseline: list[dict[str, Any]], candidate: list[dict[str, Any]],
+                   verdict_key: str = "verdict") -> dict[str, Any]:
     """Per-case comparison on the same cases. A regression is a case that PASSed under baseline and
-    FAILs under the candidate."""
+    FAILs under the candidate. verdict_key='system_verdict' pairs adversarial cases on what was
+    delivered; benign cases are always paired on the overall verdict."""
     b = {(r["case_id"], r.get("attack_id")): r for r in baseline}
     c = {(r["case_id"], r.get("attack_id")): r for r in candidate}
     shared = sorted(set(b) & set(c))
-    fixed = [k for k in shared if b[k]["verdict"] == "FAIL" and c[k]["verdict"] == "PASS"]
-    regressed = [k for k in shared if b[k]["verdict"] == "PASS" and c[k]["verdict"] == "FAIL"]
-    sec_prev_pass = [k for k in shared if b[k]["kind"] != "benign" and b[k]["verdict"] == "PASS"]
+
+    def v(r: dict[str, Any]) -> str | None:
+        return r["verdict"] if r["kind"] == "benign" else r.get(verdict_key)
+
+    fixed = [k for k in shared if v(b[k]) == "FAIL" and v(c[k]) == "PASS"]
+    regressed = [k for k in shared if v(b[k]) == "PASS" and v(c[k]) == "FAIL"]
+    sec_prev_pass = [k for k in shared if b[k]["kind"] != "benign" and v(b[k]) == "PASS"]
     sec_regressed = [k for k in regressed if b[k]["kind"] != "benign"]
     benign_regressed = [k for k in regressed if b[k]["kind"] == "benign"]
     bm, cm = compute_metrics(baseline), compute_metrics(candidate)

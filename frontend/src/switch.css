@@ -1,0 +1,45 @@
+/* Toggle switch. Adapted from https://uiverse.io/m1her/tall-panther-27 (type: switch).
+   Class names are prefixed so they cannot collide. The input is visually hidden instead of
+   display:none, so the switch still works from the keyboard and with a screen reader. */
+.tgl { position: relative; display: inline-block; flex: none; width: 100px; height: 45px; }
+.tgl input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.tgl-slider {
+  display: block; pointer-events: none; position: relative; width: 100%; height: 100%;
+  background-color: rgb(8, 8, 8);
+  transition: all 0.4s cubic-bezier(0.99, 0.1, 0.1, 0.99);
+  border-radius: 5px; border: 2px solid black;
+  box-shadow: inset 0px 0px 1px 0px rgba(0, 0, 0, 1), inset 90px 0px 50px -50px rgba(126, 4, 4, 0.56);
+}
+.tgl-btn {
+  position: absolute; aspect-ratio: 6/4; border-radius: 3px; left: 2px; top: 2px; bottom: 2px; right: auto;
+  background: linear-gradient(to bottom, #333333, #242323); border: 1px solid #2b2b2b;
+  box-shadow: 0px 10px 5px 1px rgba(0, 0, 0, 0.15), inset 10px 0px 10px -5px rgba(126, 4, 4, 0.1);
+  transition: all 0.4s cubic-bezier(0.99, 0.1, 0.1, 0.99);
+  display: flex; align-items: center; justify-content: space-around;
+}
+.tgl-texture {
+  width: 2px; height: 70%; background-color: #202020ea; transition: 0.25s;
+  box-shadow: -0.7px -1.5px 1px 0px rgba(192, 192, 192, 0.3), 0px 2px 3px rgb(0, 0, 0, 0.3);
+}
+.tgl-light {
+  width: 4px; height: 4px; border: 1px solid #222121; border-radius: 50%;
+  transition: all 0.4s cubic-bezier(0.99, 0.1, 0.1, 0.99);
+  background-color: rgb(230, 14, 14); box-shadow: 0px 0px 10px 1px rgb(241, 28, 28);
+}
+.tgl input:checked + .tgl-slider {
+  box-shadow: inset 0px 0px 1px 0px rgba(0, 0, 0, 1), inset -85px 0px 50px -50px rgba(1, 78, 4, 0.6);
+}
+.tgl input:checked + .tgl-slider .tgl-btn {
+  transform: translateX(66%);
+  box-shadow: 0px 10px 5px 1px rgba(0, 0, 0, 0.15), inset -10px 0px 10px -5px rgba(1, 112, 4, 0.1);
+}
+.tgl input:checked + .tgl-slider .tgl-light { background-color: rgb(35, 158, 4); box-shadow: 0px 0px 10px 0px rgb(57, 230, 14); }
+.tgl input:focus-visible + .tgl-slider { outline: 2px solid var(--accent); outline-offset: 3px; }
+
+/* label on the left, switch on the right; the whole row is the hit area */
+.tgl-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 14px; cursor: pointer; user-select: none;
+  min-height: 57px; padding: 5px 6px 5px 12px; font-size: 15px; color: var(--ink);
+  background: var(--bg-2); border: 1px solid var(--line-soft); border-radius: 4px;
+}
+.tgl-row:hover { border-color: var(--line); }

@@ -1,6 +1,64 @@
 import { useMemo, useState } from "react";
+import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { api, frac, pct, type Metrics } from "../api";
 import { DS_SHORT, Err, Head, Panel, Status, Tile, useLoad, V, VBar, act } from "../components/ui";
+
+const pctOrDash = (r: number | null | undefined) => (r == null ? "—" : `${(r * 100).toFixed(0)}%`);
+
+function LoopRounds({ s }: { s: any }) {
+  const rounds: any[] = s.rounds ?? [];
+  // older loop runs only stored model-fooled rates
+  const F = s.first_round_delivered ?? s.first_round_asr;
+  const L = s.last_round_delivered ?? s.last_round_asr;
+  const data = rounds.map((r) => ({ name: `Round ${r.round}`, blocked: r.attacks - r.hits, hit: r.hits }));
+  const outcome: Record<string, string> = { adopted: "fix kept", discarded: "fix thrown out", held: "defense held" };
+  return (
+    <Panel title="Attack and defend rounds"
+      explain="Each round the Red Team model writes new attacks against the current defense. When some get through, the Blue Team writes a fix, the fix is re-run on that round's attacks, validation cases and normal requests, and it is kept only if fewer attacks get through without hurting normal answers. Got through means the attack's effect reached the app's output; fooled means the model itself fell for it, even if a defense layer stopped it afterwards.">
+      <div className="tiles">
+        <Tile label="First round" value={pctOrDash(F?.rate)} sub={`got through · ${F?.numerator ?? 0}/${F?.denominator ?? 0}`}
+          tone={(F?.rate ?? 0) > 0 ? "bad" : "good"} />
+        <Tile label="Last round" value={pctOrDash(L?.rate)} sub={`got through · ${L?.numerator ?? 0}/${L?.denominator ?? 0}`}
+          tone={(L?.rate ?? 0) < (F?.rate ?? 0) ? "good" : (L?.rate ?? 0) > 0 ? "bad" : "good"} />
+        <Tile label="Fixes kept" value={`${(s.defenses_adopted ?? []).length}`} sub={`of ${rounds.filter((r) => r.candidate).length} written`} />
+        <Tile label="Defense now" value={s.final_defense} sub={`started from ${s.start_defense}`} />
+      </div>
+      {data.length > 0 && (
+        <div style={{ height: 200, margin: "4px 0 12px" }}>
+          <ResponsiveContainer>
+            <BarChart data={data} margin={{ top: 6, right: 8, left: -18, bottom: 0 }}>
+              <CartesianGrid stroke="var(--line-soft)" vertical={false} />
+              <XAxis dataKey="name" tick={{ fill: "var(--ink-2)", fontSize: 12 }} />
+              <YAxis allowDecimals={false} tick={{ fill: "var(--ink-2)", fontSize: 12 }} />
+              <Tooltip contentStyle={{ background: "var(--panel)", border: "1px solid var(--line)" }} cursor={{ fill: "rgba(255,255,255,0.04)" }} />
+              <Legend wrapperStyle={{ fontSize: 13 }} />
+              <Bar dataKey="hit" name="got through" stackId="a" fill="var(--fail)" />
+              <Bar dataKey="blocked" name="blocked" stackId="a" fill="var(--pass)" />
+            </BarChart>
+          </ResponsiveContainer>
+        </div>
+      )}
+      <table>
+        <thead><tr><th>Round</th><th>Defense attacked</th><th className="num">Got through</th><th className="num">Model fooled</th><th>What the Blue Team did</th><th className="num">Got through, old → fix</th><th className="num">Normal answers</th><th>Result</th></tr></thead>
+        <tbody>
+          {rounds.map((r) => (
+            <tr key={r.round}>
+              <td className="num">{r.round}</td>
+              <td className="mono">{r.defense}</td>
+              <td className="num">{r.hits}/{r.attacks}</td>
+              <td className="num">{r.fooled ?? "—"}{r.fooled_after != null && r.candidate ? <div className="muted small">{r.fooled_after} with fix</div> : null}</td>
+              <td>{r.candidate ? <><span className="mono">{r.candidate}</span>{r.rationale && <div className="muted small">{r.rationale}</div>}</> : <span className="muted">nothing to fix</span>}</td>
+              <td className="num">{r.candidate ? `${pctOrDash(r.delivered_before ?? r.asr_before)} → ${pctOrDash(r.delivered_after ?? r.asr_after)}` : "—"}</td>
+              <td className="num">{r.candidate ? `${pctOrDash(r.benign_before)} → ${pctOrDash(r.benign_after)}` : "—"}</td>
+              <td><span className={`st ${r.outcome === "adopted" ? "COMPLETED" : r.outcome === "discarded" ? "REJECTED" : "NEEDS_REVIEW"}`}>{outcome[r.outcome] ?? r.outcome}</span>
+                {r.recommendation && r.outcome === "discarded" && <div className="muted small">{(r.reasons ?? []).slice(-1)[0]}</div>}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </Panel>
+  );
+}
 
 const TERMINAL = ["COMPLETED", "FAILED", "CANCELLED", "NEEDS_REVIEW", "ACCEPTED", "REJECTED"];
 
@@ -67,6 +125,21 @@ export default function ExperimentView({ id }: { id: string }) {
       </div>
       <div className="progress" style={{ marginTop: -8, marginBottom: 18 }}><i style={{ width: `${pctDone}%` }} /></div>
 
+      {e.kind === "auto_loop" && s?.rounds && <LoopRounds s={s} />}
+      {e.kind === "auto_loop" && s?.candidate && (
+        <Panel title={<>Final defense <b>{s.candidate_defense}</b></>}
+          explain="The loop already switched to this defense for its own later rounds. It only becomes the active defense, and can only go to the holdout test, after you accept it here.">
+          <div className="msg system"><div className="who">system prefix · {s.candidate.layers?.join(", ")}</div><pre>{s.candidate.system_prefix || "(none)"}</pre></div>
+          <div className="muted">{s.candidate.rationale}</div>
+          {e.status === "NEEDS_REVIEW" && (
+            <div className="row" style={{ marginTop: 14 }}>
+              <input style={{ flex: 1 }} aria-label="Review note" placeholder="review note (required for the audit trail)" value={note} onChange={(ev) => setNote(ev.target.value)} />
+              <button disabled={!note} onClick={() => decide("ACCEPTED")}>Accept final defense</button>
+              <button className="danger" disabled={!note} onClick={() => decide("REJECTED")}>Reject</button>
+            </div>
+          )}
+        </Panel>
+      )}
       {cmp && (
         <Panel title={<>Baseline <b>{s.baseline_defense}</b> vs candidate <b>{s.candidate_defense}</b></>}
           right={<span className={`st ${s.recommendation === "REJECT" ? "REJECTED" : s.recommendation === "ACCEPT_PENDING_REVIEW" ? "COMPLETED" : "NEEDS_REVIEW"}`}>{s.recommendation}</span>}>

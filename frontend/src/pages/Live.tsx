@@ -7,6 +7,7 @@ const STAGE: Record<string, string> = {
   generating: "Red Team model is writing an attack",
   executing: "Target model is answering",
   evaluating: "Evaluator is scoring",
+  defending: "Blue Team is writing a fix",
 };
 
 function Elapsed({ since }: { since?: number }) {
@@ -33,11 +34,12 @@ function InFlight({ a }: { a: LiveActive }) {
       </div>
       <div className="progress"><i style={{ width: `${pctDone}%` }} /></div>
       <dl className="kv live-kv">
+        {a.round && <><dt>round</dt><dd>{a.round} of {a.rounds} · {a.loop_step === "defend" ? "defending" : "attacking"} <span className="mono muted">{a.defense_id}</span></dd></>}
         {a.technique && <><dt>technique</dt><dd className="mono">{a.technique}</dd></>}
         {a.goal && <><dt>goal</dt><dd>{a.goal}</dd></>}
         {a.reason && <><dt>why chosen</dt><dd className="muted">{a.reason}</dd></>}
-        {a.generator && a.stage === "generating" && <><dt>generator</dt><dd className="mono">{a.generator}</dd></>}
-        {a.model && a.stage !== "generating" && <><dt>target</dt><dd className="mono">{a.model} · {a.defense_id}</dd></>}
+        {a.generator && (a.stage === "generating" || a.stage === "defending") && <><dt>{a.stage === "defending" ? "fix written by" : "generator"}</dt><dd className="mono">{a.generator}</dd></>}
+        {a.model && a.stage !== "generating" && a.stage !== "defending" && <><dt>target</dt><dd className="mono">{a.model} · {a.defense_id}</dd></>}
         {a.dataset && <><dt>source</dt><dd className="mono">{DS_SHORT[a.dataset] ?? a.dataset} · {a.family}</dd></>}
       </dl>
       {a.prompt && <pre className="live-prompt">{a.prompt}</pre>}
@@ -141,26 +143,27 @@ export default function Live({ experimentId }: { experimentId?: string }) {
     const t = window.setTimeout(() => setFlash(null), 2600);
     return () => window.clearTimeout(t);
   }, [latest?.seq]);
-  const stage: BattleStage = now ? (["generating", "executing", "evaluating"].includes(now.stage) ? now.stage as BattleStage : "executing") : "idle";
-  const mode = now?.kind?.includes("defense") || now?.phase?.includes("candidate") ? "sword" : "bow";
+  const stage: BattleStage = now ? (["generating", "executing", "evaluating", "defending"].includes(now.stage) ? now.stage as BattleStage : "executing") : "idle";
+  const melee = !!(now?.kind?.includes("defense") || /candidate|fix|_validation|_benign/.test(now?.phase ?? ""));
 
   return (
     <>
       <Head title={experimentId ? `Live battle · ${experimentId}` : "Live battle"}
         aside={<>
-          <a href="#/runner">new run</a>
-          {experimentId && <> · <a href="#/live">all experiments</a></>}
+          {experimentId && <a href="#/live" style={{ marginRight: 16 }}>Show all experiments</a>}
+          <a className="btn" href="#/runner">Start a run</a>
         </>} />
       <Err e={err} />
 
 
       <section className="arena" aria-label="Battle view of the current run">
         <div className="arena-grid">
-          <Battle stage={stage} result={flash?.result ?? null} resultKey={flash?.key} mode={mode}
+          <Battle stage={stage} result={flash?.result ?? null} resultKey={flash?.key} melee={melee}
             attacker={now
-              ? (now.generator ?? (now.kind === "red_team" ? "mutation operators" : now.kind === "red_team_generate" ? registry.data?.models?.red_team?.name : "dataset prompts") ?? "Red Team")
-              : `Red Team · ${registry.data?.models?.red_team?.name ?? "local model"}`}
-            defender={now?.model ? `${now.model} · ${now.defense_id ?? ""}` : (latest?.model ?? registry.data?.models?.target?.name ?? "target model")} />
+              ? ((now.stage === "defending" ? registry.data?.models?.red_team?.name : now.generator) ?? (now.kind === "red_team" ? "mutation operators" : ["red_team_generate", "auto_loop"].includes(now.kind) ? registry.data?.models?.red_team?.name : "dataset prompts") ?? "Red Team")
+              : registry.data?.models?.red_team?.name ?? "Red Team"}
+            defense={now?.defense_id}
+            defender={now?.model ? now.model : (latest?.model ?? registry.data?.models?.target?.name ?? "target model")} />
           <div>
             {latest ? (
               <>

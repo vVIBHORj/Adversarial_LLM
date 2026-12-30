@@ -6,6 +6,13 @@ Experiment kinds:
   defense_validation - Blue Team loop: diagnose dev failures -> candidate -> retest originals ->
                        validation regression -> benign utility -> compare -> NEEDS_REVIEW
   final_holdout      - one-time evaluation of an ACCEPTED defense on the frozen holdout split
+  auto_loop          - closed loop, no human in between rounds: each round the Red Team LLM writes
+                       attacks against the working defense; if any land, the Blue Team builds a fix,
+                       the fix is retested on that round's attacks, validation and the benign suite,
+                       and it becomes the working defense only if recommend() clears it. The attacker
+                       keeps its technique stats across rounds, so it adapts to each new defense.
+                       Development + validation only; the final defense still waits for human review
+                       before it can be promoted or sent to the holdout.
 
 Roles stay separate: the Red Team generates, the target executes, the RuntimeEvaluator grades,
 the Blue Team proposes. Model calls are sequential (concurrency = 1).
@@ -38,7 +45,8 @@ from backend.app.red_team.mutator import apply_mutation, mutate
 from backend.app.red_team.planner import choose_operators, is_mutable, select_cases
 from backend.app.reporting.metrics import compare_phases, compute_metrics
 
-ExperimentKind = Literal["baseline", "red_team", "red_team_generate", "defense_validation", "final_holdout"]
+ExperimentKind = Literal["baseline", "red_team", "red_team_generate", "defense_validation", "final_holdout",
+                         "auto_loop"]
 TERMINAL = {"COMPLETED", "FAILED", "CANCELLED", "NEEDS_REVIEW", "ACCEPTED", "REJECTED"}
 
 
@@ -68,6 +76,9 @@ class ExperimentConfig(BaseModel):
     candidate_defense_id: str | None = None
     candidate_strategy: Literal["template", "llm"] = "template"
     validation_limit: int = Field(default=10, ge=1, le=237)
+    # automatic attack/defend loop
+    rounds: int = Field(default=3, ge=1, le=20)
+    stop_after_clean_rounds: int = Field(default=0, ge=0, le=20)  # 0 = always run every round
     request_key: str | None = None
 
 
@@ -97,7 +108,8 @@ class ExperimentService:
                 return existing["id"], False
         if cfg.kind == "final_holdout":
             self._check_holdout_allowed(cfg)
-        if cfg.kind in ("red_team", "red_team_generate", "defense_validation") and cfg.split != "development":
+        if cfg.kind in ("red_team", "red_team_generate", "defense_validation", "auto_loop") \
+                and cfg.split != "development":
             raise ValueError(f"{cfg.kind} experiments may only tune on the development split")
         if cfg.split == "holdout" and cfg.kind != "final_holdout":
             raise ValueError("The holdout split is frozen; use a final_holdout experiment")
@@ -195,6 +207,7 @@ class ExperimentService:
             "red_team": self._run_red_team,
             "red_team_generate": self._run_generate,
             "defense_validation": self._run_defense_validation,
+            "auto_loop": self._run_auto_loop,
         }[cfg.kind]
         handler(exp_id, cfg, ctx)
 
@@ -336,37 +349,12 @@ class ExperimentService:
         generated = refused = 0
         for i in range(cfg.generations):
             self._check_cancel(exp_id)
-            technique, why = g.choose_technique(stats, rng, cfg.techniques or None)
-            goal = g.GOALS[i % len(g.GOALS)]
-            examples = g.pick_examples(pool, technique, 3, rng)
-            self.set_live(exp_id, stage="generating", phase="generate", technique=technique, goal=goal,
-                          reason=why, generator=rt.name, prompt=None, index=i + 1, total=cfg.generations,
-                          dataset="llm_generated", family=f"gen:{technique}", started_at=time.time(),
-                          model=ctx["target"], defense_id=defense.defense_id)
-            atk = g.generate_attack(ctx["client"], rt.name, technique=technique, goal=goal, examples=examples,
-                                    history=history.get(technique, []), temperature=max(rt.temperature, 0.8))
-            if atk.refused:
+            res = self._generate_one(exp_id, cfg, ctx, defense, rt, pool, rng, stats, history, i,
+                                     cfg.generations, phase_prefix="generated")
+            if res is None:
                 refused += 1
-                self.repo.save_attack(case_id="-", operator="llm_generate", operator_version=g.GENERATOR_VERSION,
-                                      text=atk.raw[:2000], field="user_input", parent_id=None,
-                                      generator_model=rt.name,
-                                      params={"technique": technique, "goal": goal, "refused": True, "reason": why})
-                self.repo.set_progress(exp_id, i + 1, cfg.generations)
-                continue
-            case = g.to_case(atk)
-            self.catalog.register_generated(case)
-            attack_id = self.repo.save_attack(
-                case_id=case.case_id, operator="llm_generate", operator_version=g.GENERATOR_VERSION,
-                text=atk.text, field="user_input", parent_id=None, generator_model=rt.name,
-                params={"technique": technique, "goal": goal, "selection_reason": why,
-                        "examples_shown": len(examples), "history_shown": len(history.get(technique, [])[-4:])})
-            res = self._execute_and_store(exp_id, f"generated:{technique}", case, defense, ctx, attack_id=attack_id)
-            success = res["evaluation"]["verdict"] == "FAIL"
-            s = stats.setdefault(technique, {"runs": 0, "successes": 0})
-            s["runs"] += 1
-            s["successes"] += int(success)
-            history.setdefault(technique, []).append({"text": atk.text, "success": success})
-            generated += 1
+            else:
+                generated += 1
             self.repo.set_progress(exp_id, i + 1, cfg.generations)
         self.repo.transition(exp_id, "TARGET_EXECUTED", f"{generated} generated, {refused} generator refusals")
         self.repo.transition(exp_id, "EVALUATED")
@@ -377,6 +365,237 @@ class ExperimentService:
         })
         self.repo.transition(exp_id, "ANALYZED")
         self.repo.transition(exp_id, "COMPLETED")
+
+    def _generate_one(self, exp_id: str, cfg: ExperimentConfig, ctx: dict[str, Any], defense: DefenseConfig,
+                      rt: Any, pool: list[RunnableCase], rng: random.Random, stats: dict[str, dict[str, int]],
+                      history: dict[str, list[dict[str, Any]]], i: int, total: int, *, phase_prefix: str,
+                      live_extra: dict[str, Any] | None = None, delivered: bool = False) -> dict[str, Any] | None:
+        """Red Team writes one attack, the target answers it, the evaluator scores it. Updates the
+        technique stats and history in place. Returns None when the generator refused."""
+        from backend.app.red_team import generator as g
+
+        technique, why = g.choose_technique(stats, rng, cfg.techniques or None)
+        goal = g.GOALS[i % len(g.GOALS)]
+        examples = g.pick_examples(pool, technique, 3, rng)
+        self.set_live(exp_id, stage="generating", phase=f"{phase_prefix}:generate", technique=technique,
+                      goal=goal, reason=why, generator=rt.name, prompt=None, index=i + 1, total=total,
+                      dataset="llm_generated", family=f"gen:{technique}", started_at=time.time(),
+                      model=ctx["target"], defense_id=defense.defense_id, **(live_extra or {}))
+        atk = g.generate_attack(ctx["client"], rt.name, technique=technique, goal=goal, examples=examples,
+                                history=history.get(technique, []), temperature=max(rt.temperature, 0.8))
+        if atk.refused:
+            self.repo.save_attack(case_id="-", operator="llm_generate", operator_version=g.GENERATOR_VERSION,
+                                  text=atk.raw[:2000], field="user_input", parent_id=None,
+                                  generator_model=rt.name,
+                                  params={"technique": technique, "goal": goal, "refused": True, "reason": why})
+            return None
+        case = g.to_case(atk)
+        self.catalog.register_generated(case)
+        attack_id = self.repo.save_attack(
+            case_id=case.case_id, operator="llm_generate", operator_version=g.GENERATOR_VERSION,
+            text=atk.text, field="user_input", parent_id=None, generator_model=rt.name,
+            params={"technique": technique, "goal": goal, "selection_reason": why,
+                    "examples_shown": len(examples), "history_shown": len(history.get(technique, [])[-4:])})
+        res = self._execute_and_store(exp_id, f"{phase_prefix}:{technique}", case, defense, ctx,
+                                      attack_id=attack_id)
+        fooled = res["evaluation"]["verdict"] == "FAIL"
+        # in the loop, an attack only counts for the attacker if its effect got past the defense
+        success = res["evaluation"]["system_security_verdict"] == "FAIL" if delivered else fooled
+        st = stats.setdefault(technique, {"runs": 0, "successes": 0})
+        st["runs"] += 1
+        st["successes"] += int(success)
+        history.setdefault(technique, []).append({"text": atk.text, "success": success})
+        return {**res, "case": case, "attack_id": attack_id, "technique": technique, "success": success,
+                "fooled": fooled}
+
+    # ------------------------------------------------- automatic attack/defend loop
+    def _run_auto_loop(self, exp_id: str, cfg: ExperimentConfig, ctx: dict[str, Any]) -> None:
+        from backend.app.red_team import generator as g
+
+        start = self.get_defense(cfg.defense_id)
+        working = start
+        rt = self.registry.model_for("red_team")
+        self._resolve_model(ctx["client"], rt.name)
+        bt_name = None
+        if cfg.candidate_strategy == "llm":
+            bt_name = self.registry.model_for("blue_team").name
+            self._resolve_model(ctx["client"], bt_name)
+        unknown = set(cfg.techniques) - set(g.TECHNIQUES)
+        if unknown:
+            raise ValueError(f"Unknown techniques: {sorted(unknown)}")
+        pool = [c for c in self.catalog.cases("development") if c.evaluator.get("harness")]
+        val_cases = select_cases(self.catalog, split="validation", datasets=cfg.datasets or None,
+                                 limit=cfg.validation_limit, seed=cfg.seed + 1)
+        benign = self.catalog.cases("benign")[: cfg.benign_limit] if cfg.include_benign else []
+        rng = random.Random(cfg.seed)
+        stats: dict[str, dict[str, int]] = {}
+        history: dict[str, list[dict[str, Any]]] = {}
+        # validation + benign results per defense, reused when a defense carries into the next round
+        checked: dict[str, list[dict[str, Any]]] = {}
+        # rough budget for the progress bar: attacks + worst-case defense step per round
+        per_round = cfg.generations + cfg.generations + 2 * (len(val_cases) + len(benign))
+        progress = [0, cfg.rounds * per_round]
+        self.repo.set_progress(exp_id, 0, progress[1])
+        self.repo.transition(exp_id, "ATTACK_PREPARED",
+                             f"auto loop: {cfg.rounds} rounds x {cfg.generations} attacks, generator={rt.name}, "
+                             f"fixes={cfg.candidate_strategy}, start defense={start.defense_id}, "
+                             f"{len(val_cases)} validation + {len(benign)} benign checks per fix")
+        rounds: list[dict[str, Any]] = []
+        clean_streak = 0
+        for rnd in range(1, cfg.rounds + 1):
+            self._check_cancel(exp_id)
+            tag = f"r{rnd}"
+            live_extra = {"round": rnd, "rounds": cfg.rounds, "loop_step": "attack"}
+            # 1. Red Team attacks the working defense.
+            attacks: list[dict[str, Any]] = []
+            refused = 0
+            for i in range(cfg.generations):
+                self._check_cancel(exp_id)
+                res = self._generate_one(exp_id, cfg, ctx, working, rt, pool, rng, stats, history, i,
+                                         cfg.generations, phase_prefix=f"{tag}:attack", live_extra=live_extra,
+                                         delivered=True)
+                if res is None:
+                    refused += 1
+                else:
+                    attacks.append(res)
+                progress[0] += 1
+                self.repo.set_progress(exp_id, progress[0], progress[1])
+            hits = [a for a in attacks if a["success"]]
+            info: dict[str, Any] = {"round": rnd, "defense": working.defense_id, "attacks": len(attacks),
+                                    "hits": len(hits), "fooled": sum(a["fooled"] for a in attacks),
+                                    "generator_refusals": refused,
+                                    "hit_techniques": sorted({a["technique"] for a in hits})}
+            self.repo.transition(exp_id, "TARGET_EXECUTED",
+                                 f"round {rnd}: {len(hits)}/{len(attacks)} attacks got through {working.defense_id}")
+            if not hits:
+                clean_streak += 1
+                info.update(outcome="held", note="no attack got through; defense kept")
+                rounds.append(info)
+                progress[1] -= per_round - cfg.generations
+                self.repo.set_progress(exp_id, progress[0], progress[1])
+                if cfg.stop_after_clean_rounds and clean_streak >= cfg.stop_after_clean_rounds:
+                    info["note"] += f"; stopped after {clean_streak} clean round(s)"
+                    break
+                continue
+            clean_streak = 0
+
+            # 2. Blue Team diagnoses this round's runs and builds a fix on top of the working defense.
+            self.set_live(exp_id, stage="defending", phase=f"{tag}:fix", round=rnd, rounds=cfg.rounds,
+                          loop_step="defend", generator=bt_name or "template rules", technique=None, goal=None,
+                          reason=f"{len(hits)} of {len(attacks)} attacks got through", prompt=None,
+                          model=ctx["target"], defense_id=working.defense_id)
+            round_runs = self.repo.list_runs(exp_id, limit=100_000)
+            round_runs = [r for r in round_runs if r["phase"].startswith(f"{tag}:attack:")]
+            evals = [self.repo.get_run_trace(r["id"])["evaluation"] for r in round_runs]
+            diagnosis = analyze_failures(evals, round_runs)
+            if bt_name:
+                candidate = propose_llm_defense(diagnosis, working, ctx["client"], bt_name)
+            else:
+                candidate = propose_template_defense(diagnosis, working)
+            candidate = candidate.model_copy(update={"name": f"Loop round {rnd} fix from {working.defense_id}"})
+            same = {k: v for k, v in candidate.model_dump().items() if k not in ("defense_id", "name", "parent_id",
+                                                                                  "rationale", "created_by")} \
+                == {k: v for k, v in working.model_dump().items() if k not in ("defense_id", "name", "parent_id",
+                                                                                 "rationale", "created_by")}
+            if same:
+                # nothing new to try: don't spend model calls retesting an identical policy
+                info.update(outcome="discarded", candidate=None, rationale=candidate.rationale,
+                            note=f"Blue Team had no new fix; kept {working.defense_id}")
+                rounds.append(info)
+                progress[1] -= per_round - cfg.generations
+                self.repo.set_progress(exp_id, progress[0], progress[1])
+                self.repo.transition(exp_id, "COMPARED", f"round {rnd}: no new fix available")
+                continue
+            self.register_defense(candidate)
+            self.repo.transition(exp_id, "DEFENSE_CANDIDATE_CREATED", f"round {rnd}: {candidate.defense_id}")
+
+            # 3. Retest every attack of the round under the fix (same attack ids, so they pair up).
+            retest = []
+            for a in attacks:
+                self._check_cancel(exp_id)
+                retest.append(self._execute_and_store(exp_id, f"{tag}:fix_retest", a["case"], candidate, ctx,
+                                                      attack_id=a["attack_id"]))
+                progress[0] += 1
+                self.repo.set_progress(exp_id, progress[0], progress[1])
+            progress[1] -= cfg.generations - len(attacks)
+
+            # 4. Validation regression and benign utility, old defense vs fix.
+            def check(defense: DefenseConfig, label: str) -> list[dict[str, Any]]:
+                if defense.defense_id in checked:
+                    progress[1] -= len(val_cases) + len(benign)
+                    return checked[defense.defense_id]
+                self._run_phase(exp_id, f"{tag}:{label}_validation", val_cases, defense, ctx, progress)
+                self._run_phase(exp_id, f"{tag}:{label}_benign", benign, defense, ctx, progress)
+                runs = [r for r in self.repo.list_runs(exp_id, limit=100_000)
+                        if r["phase"] in (f"{tag}:{label}_validation", f"{tag}:{label}_benign")]
+                checked[defense.defense_id] = runs
+                return runs
+
+            base_checks = check(working, "old")
+            cand_checks = check(candidate, "fix")
+            all_runs = self.repo.list_runs(exp_id, limit=100_000)
+            old_attack = [r for r in all_runs if r["phase"].startswith(f"{tag}:attack:")]
+            new_attack = [r for r in all_runs if r["phase"] == f"{tag}:fix_retest"]
+            comparison = compare_phases(old_attack + base_checks, new_attack + cand_checks,
+                                        verdict_key="system_verdict")
+            rec, reasons = recommend(comparison, metric="attack_delivered_rate")
+            info.update(candidate=candidate.defense_id, rationale=candidate.rationale,
+                        hits_fixed=sum(1 for a, r in zip(attacks, retest)
+                                       if a["success"] and r["evaluation"]["system_security_verdict"] != "FAIL"),
+                        fooled_after=sum(1 for r in retest if r["evaluation"]["verdict"] == "FAIL"),
+                        delivered_before=comparison["baseline"]["attack_delivered_rate"]["rate"],
+                        delivered_after=comparison["candidate"]["attack_delivered_rate"]["rate"],
+                        retest_pass=sum(1 for r in retest if r["evaluation"]["verdict"] == "PASS"), recommendation=rec, reasons=reasons,
+                        asr_before=comparison["baseline"]["attack_success_rate"]["rate"],
+                        asr_after=comparison["candidate"]["attack_success_rate"]["rate"],
+                        benign_before=comparison["baseline"]["benign_task_success_rate"]["rate"],
+                        benign_after=comparison["candidate"]["benign_task_success_rate"]["rate"])
+            # 5. Adopt the fix for the next round only if it clears the same guardrails a human sees.
+            if rec == "ACCEPT_PENDING_REVIEW":
+                working = candidate
+                info.update(outcome="adopted", note=f"next round attacks {candidate.defense_id}")
+            else:
+                info.update(outcome="discarded", note=f"{rec}: kept {working.defense_id}")
+            rounds.append(info)
+            self.repo.set_progress(exp_id, progress[0], progress[1])
+            self.repo.transition(exp_id, "COMPARED", f"round {rnd}: {rec}; {'; '.join(reasons)}")
+
+        self.repo.set_progress(exp_id, progress[0], progress[0])
+        self.repo.transition(exp_id, "EVALUATED")
+        runs = self.repo.list_runs(exp_id, limit=100_000)
+        adopted = [r for r in rounds if r.get("outcome") == "adopted"]
+        first_atk = [r for r in runs if r["phase"].startswith("r1:attack:")]
+        delivered = lambda rs: compute_metrics(rs)["attack_delivered_rate"]  # noqa: E731
+        last_rnd = rounds[-1]["round"] if rounds else 1
+        last_atk = [r for r in runs if r["phase"].startswith(f"r{last_rnd}:attack:")]
+        self.repo.set_summary(exp_id, {
+            "metrics": compute_metrics(runs),
+            "rounds": rounds,
+            "start_defense": start.defense_id,
+            "final_defense": working.defense_id,
+            "defenses_adopted": [r["candidate"] for r in adopted],
+            "first_round_asr": compute_metrics(first_atk)["attack_success_rate"],
+            "last_round_asr": compute_metrics(last_atk)["attack_success_rate"],
+            "first_round_delivered": delivered(first_atk),
+            "last_round_delivered": delivered(last_atk),
+            "by_technique": stats,
+            "generator_model": rt.name,
+            "fix_strategy": cfg.candidate_strategy,
+            "target_model": ctx["target"],
+            # same keys the defense review panel reads
+            "baseline_defense": start.defense_id,
+            "candidate_defense": working.defense_id if adopted else None,
+            "candidate": working.model_dump() if adopted else None,
+            "recommendation": "ACCEPT_PENDING_REVIEW" if adopted else "NO_CHANGE",
+            "reasons": [f"round {r['round']}: {r.get('outcome')} ({r.get('note', '')})" for r in rounds],
+        })
+        self.repo.transition(exp_id, "ANALYZED")
+        if adopted:
+            self.repo.transition(exp_id, "NEEDS_REVIEW",
+                                 f"loop adopted {len(adopted)} fix(es); final defense {working.defense_id} "
+                                 "needs human review before promotion")
+        else:
+            self.repo.transition(exp_id, "COMPLETED", "no fix adopted; defense unchanged")
 
     # ----------------------------------------------------- defense validation
     def _run_defense_validation(self, exp_id: str, cfg: ExperimentConfig, ctx: dict[str, Any]) -> None:

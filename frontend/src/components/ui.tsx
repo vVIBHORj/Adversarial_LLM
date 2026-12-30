@@ -91,6 +91,26 @@ export function act(fn: () => void, label?: string) {
   };
 }
 
+/** On/off switch with its label. Use this for every boolean instead of a checkbox. */
+export function Toggle({ checked, onChange, children, title }: {
+  checked: boolean; onChange: (on: boolean) => void; children: React.ReactNode; title?: string;
+}) {
+  return (
+    <label className="tgl-row" title={title}>
+      <span>{children}</span>
+      <span className="tgl">
+        <input type="checkbox" role="switch" checked={checked} onChange={(e) => onChange(e.target.checked)} />
+        <span className="tgl-slider">
+          <span className="tgl-btn">
+            <span className="tgl-light" /><span className="tgl-texture" /><span className="tgl-texture" />
+            <span className="tgl-texture" /><span className="tgl-light" />
+          </span>
+        </span>
+      </span>
+    </label>
+  );
+}
+
 export function Err({ e }: { e: string | null }) {
   return e ? <div className="err">{e}</div> : null;
 }

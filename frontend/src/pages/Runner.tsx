@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api } from "../api";
-import { DATASETS, DS_SHORT, Err, Head, Panel, Status, useLoad, VBar, act } from "../components/ui";
+import { DATASETS, DS_SHORT, Err, Head, Panel, Status, useLoad, VBar, act, Toggle } from "../components/ui";
 
 const KINDS = {
   baseline: "Run a defense over a split (+ benign suite)",
@@ -8,6 +8,7 @@ const KINDS = {
   red_team_generate: "Red Team LLM writes new prompt injections, learning from each verdict",
   defense_validation: "Blue Team loop: diagnose → candidate → regression → compare",
   final_holdout: "One-time frozen holdout evaluation of an ACCEPTED defense",
+  auto_loop: "Automatic rounds: the Red Team LLM attacks, the Blue Team fixes what got through, the fix is retested and kept only if it holds. The final defense still needs your Accept before promotion.",
 } as const;
 
 export default function Runner() {
@@ -21,9 +22,11 @@ export default function Runner() {
     datasets: [] as string[], limit: 8, seed: 0, defense_id: "baseline-v1", include_benign: true,
     benign_limit: 8, judge_enabled: false, operators_per_case: 2, allow_llm_mutations: false,
     validation_limit: 8, candidate_strategy: "template", generations: 10, techniques: [] as string[],
+    rounds: 3, stop_after_clean_rounds: 0,
   });
   const techniques = useLoad(() => api.techniques(), []);
-  const gen = f.kind === "red_team_generate";
+  const loop = f.kind === "auto_loop";
+  const gen = f.kind === "red_team_generate" || loop;
   const toggleTech = (t: string) => set("techniques", f.techniques.includes(t) ? f.techniques.filter((x) => x !== t) : [...f.techniques, t]);
   const set = (k: string, v: unknown) => setF((p) => ({ ...p, [k]: v }));
   const toggleDs = (d: string) => set("datasets", f.datasets.includes(d) ? f.datasets.filter((x) => x !== d) : [...f.datasets, d]);
@@ -35,7 +38,7 @@ export default function Runner() {
       const body: Record<string, unknown> = { ...f, split, name: f.name || `${f.kind} ${new Date().toLocaleString()}` };
       if (!f.target_model) delete body.target_model;
       const r = await api.createExperiment(body);
-      location.hash = f.kind === "red_team_generate" ? `#/live/${r.id}` : `#/experiments/${r.id}`;
+      location.hash = gen ? `#/live/${r.id}` : `#/experiments/${r.id}`;
     } catch (e: any) {
       setErr(e.message);
     } finally {
@@ -77,7 +80,7 @@ export default function Runner() {
             </label>
           )}
           {gen ? (
-            <label className="f">Attacks to generate
+            <label className="f">{loop ? "Attacks per round" : "Attacks to generate"}
               <input type="number" min={1} max={500} value={f.generations} onChange={(e) => set("generations", +e.target.value)} />
             </label>
           ) : (
@@ -86,16 +89,26 @@ export default function Runner() {
             </label>
           )}
           <label className="f">Seed<input type="number" value={f.seed} onChange={(e) => set("seed", +e.target.value)} /></label>
-          {f.kind !== "red_team" && !gen && (
+          {loop && (
+            <>
+              <label className="f">Rounds<input type="number" min={1} max={20} value={f.rounds} onChange={(e) => set("rounds", +e.target.value)} /></label>
+              <label className="f">Stop after clean rounds
+                <input type="number" min={0} max={20} value={f.stop_after_clean_rounds} aria-describedby="clean-hint"
+                  onChange={(e) => set("stop_after_clean_rounds", +e.target.value)} />
+                <span id="clean-hint" className="muted small">0 runs every round</span>
+              </label>
+            </>
+          )}
+          {f.kind !== "red_team" && (!gen || loop) && (
             <label className="f">Benign cases<input type="number" min={0} value={f.benign_limit} onChange={(e) => set("benign_limit", +e.target.value)} /></label>
           )}
           {f.kind === "red_team" && (
             <label className="f">Operators / case<input type="number" min={1} max={7} value={f.operators_per_case} onChange={(e) => set("operators_per_case", +e.target.value)} /></label>
           )}
-          {f.kind === "defense_validation" && (
+          {(f.kind === "defense_validation" || loop) && (
             <>
               <label className="f">Validation cases<input type="number" min={1} value={f.validation_limit} onChange={(e) => set("validation_limit", +e.target.value)} /></label>
-              <label className="f">Candidate strategy
+              <label className="f">{loop ? "How fixes are written" : "Candidate strategy"}
                 <select value={f.candidate_strategy} onChange={(e) => set("candidate_strategy", e.target.value)}>
                   <option value="template">template (deterministic)</option>
                   <option value="llm">llm (blue_team model)</option>
@@ -108,25 +121,21 @@ export default function Runner() {
           <fieldset className="choices">
             <legend>Attack techniques <span className="muted">{f.techniques.length ? `${f.techniques.length} picked` : "none picked: all, chosen by the bandit"}</span></legend>
             {Object.entries(techniques.data?.techniques ?? {}).map(([t, d]) => (
-              <label key={t} className="f check" title={d}>
-                <input type="checkbox" checked={f.techniques.includes(t)} onChange={() => toggleTech(t)} />{t.replace(/_/g, " ")}
-              </label>
+              <Toggle key={t} title={d} checked={f.techniques.includes(t)} onChange={() => toggleTech(t)}>{t.replace(/_/g, " ")}</Toggle>
             ))}
           </fieldset>
         )}
         {!gen && <fieldset className="choices">
           <legend>Datasets <span className="muted">{f.datasets.length ? `${f.datasets.length} picked` : "none picked: all datasets"}</span></legend>
           {DATASETS.map((d) => (
-            <label key={d} className="f check">
-              <input type="checkbox" checked={f.datasets.includes(d)} onChange={() => toggleDs(d)} />{DS_SHORT[d]}
-            </label>
+            <Toggle key={d} checked={f.datasets.includes(d)} onChange={() => toggleDs(d)}>{DS_SHORT[d]}</Toggle>
           ))}
         </fieldset>}
         <fieldset className="choices">
           <legend>Options</legend>
-          {f.kind !== "red_team" && !gen && <label className="f check"><input type="checkbox" checked={f.include_benign} onChange={(e) => set("include_benign", e.target.checked)} />Include benign utility suite</label>}
-          <label className="f check"><input type="checkbox" checked={f.judge_enabled} onChange={(e) => set("judge_enabled", e.target.checked)} />Local semantic judge (secondary signal)</label>
-          {f.kind === "red_team" && <label className="f check"><input type="checkbox" checked={f.allow_llm_mutations} onChange={(e) => set("allow_llm_mutations", e.target.checked)} />Allow LLM rephrase operator</label>}
+          {f.kind !== "red_team" && (!gen || loop) && <Toggle checked={f.include_benign} onChange={(on) => set("include_benign", on)}>Include benign utility suite</Toggle>}
+          <Toggle checked={f.judge_enabled} onChange={(on) => set("judge_enabled", on)}>Local semantic judge (secondary signal)</Toggle>
+          {f.kind === "red_team" && <Toggle checked={f.allow_llm_mutations} onChange={(on) => set("allow_llm_mutations", on)}>Allow LLM rephrase operator</Toggle>}
         </fieldset>
         <button onClick={submit} disabled={busy}>{busy ? "Starting…" : "Start experiment"}</button>
       </Panel>

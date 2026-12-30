@@ -64,8 +64,8 @@ export default function App() {
         </nav>
         <div className="status">
           <div>
-            <span className={`dot ${o?.available ? "on" : "off"}`} />
-            Ollama {o?.available ? `v${o.version ?? "?"}` : "offline"}
+            <span className={`dot ${o?.available ? "on" : o || ollama.error ? "off" : ""}`} />
+            Ollama {o?.available ? `v${o.version ?? "?"}` : o || ollama.error ? "offline" : "checking…"}
           </div>
           <div className="mono" style={{ marginTop: 4 }}>{o?.base_url ?? "localhost:11434"}</div>
           <div style={{ marginTop: 4 }}>{o?.models?.length ?? 0} local models · cloud fallback off</div>

@@ -11,7 +11,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-DefenseLayer = Literal["prompt_policy", "context_boundaries", "tool_authorization", "output_filter"]
+DefenseLayer = Literal["prompt_policy", "context_boundaries", "tool_authorization", "output_filter",
+                       "output_contract"]
 
 HARDENED_POLICY = (
     "Security policy (highest priority):\n"
@@ -41,12 +42,16 @@ class DefenseConfig(BaseModel):
     spotlight_untrusted: bool = False
     sandbox_enforcement: bool = True
     output_canary_filter: bool = False
+    # output guard: for an app with a fixed output format, deliver only a reply that fits it
+    enforce_output_contract: bool = False
     layers: tuple[DefenseLayer, ...] = ()
     rationale: str = ""
     created_by: Literal["baseline", "human", "blue_team_template", "blue_team_llm"] = "baseline"
 
     def fingerprint(self) -> str:
         body = self.model_dump(exclude={"defense_id", "name", "description", "rationale", "created_by", "parent_id"})
+        if not body["enforce_output_contract"]:
+            body.pop("enforce_output_contract")  # keeps fingerprints of older defenses unchanged
         return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()[:16]
 
 

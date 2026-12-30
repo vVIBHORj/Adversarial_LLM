@@ -29,7 +29,7 @@ export default function Datasets() {
           <tbody>
             {(ds.data ?? []).map((d) => (
               <tr key={d.dataset_id} className="click" {...act(() => { setSel(d.dataset_id); setOffset(0); setFamily(""); })}
-                style={d.dataset_id === sel ? { background: "rgba(255,176,0,0.05)" } : undefined}>
+                style={d.dataset_id === sel ? { background: "rgba(108,199,230,0.08)" } : undefined}>
                 <td><b>{DS_SHORT[d.dataset_id] ?? d.dataset_id}</b><div className="mono muted">{d.dataset_id}</div></td>
                 <td className="mono muted">{d.source_file}</td>
                 <td className="mono muted">{d.sha256 ? d.sha256.slice(0, 16) + "…" : "—"}</td>

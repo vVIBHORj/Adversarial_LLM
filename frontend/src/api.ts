@@ -162,6 +162,7 @@ export const api = {
 
 export interface LiveActive {
   experiment_id: string; name: string; kind: string; status: string; stage: string;
+  round?: number; rounds?: number; loop_step?: "attack" | "defend";
   progress_done: number; progress_total: number; started_at?: number; updated_at: number;
   case_id?: string; dataset?: string; family?: string; prompt?: string | null; phase?: string;
   technique?: string; goal?: string; reason?: string; generator?: string; model?: string; defense_id?: string;
